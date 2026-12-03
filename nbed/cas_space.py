@@ -72,7 +72,9 @@ from __future__ import annotations
 
 import copy
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from pyscf import gto, mcscf
 
@@ -83,7 +85,18 @@ from pyscf import mp
 
 
 
-from .act_env_space import describe_orbital, lowdin_populations, orbital_spread
+from numpy.typing import ArrayLike
+
+from .act_env_space import (
+    FloatArray,
+    IndexArray,
+    describe_orbital,
+    lowdin_populations,
+    orbital_spread,
+)
+
+if TYPE_CHECKING:
+    from pyscf import scf
 
 ##################################################################################
 ############### stage 1: where the fragment's valence space lives ################
@@ -673,6 +686,271 @@ def select_cas_by_mp2_no(mf, atom_indices, n_cas_vir, n_cas_occ=None, n_pool=Non
         n_pool=n_pool,
         e_corr_pool=pool_mp2.e_corr,
         atom_indices=nbed.backend.xp.asarray(atom_indices),
+    )
+
+
+##################################################################################
+############## concentric localization of the embedded virtuals ##################
+##################################################################################
+
+
+@dataclass(frozen=True, slots=True)
+class CLSelection:
+    """Virtual orbitals of an embedded mean field ordered by concentric shells.
+
+    Attributes:
+        c_full: ``(nao, nmo)`` orbitals spanning what the embedded mean field spans.
+            Occupied and environment columns are unchanged; the environment-free
+            virtual columns hold the shells in order, then the remainder. Pass this
+            as ``act_emb_C`` to ``EmbedSCF.get_mo_integrals``.
+        occ_cols: Columns of the occupied orbitals.
+        shell_cols: One array of columns per shell, shell 0 first.
+        remainder_cols: Environment-free virtual columns left outside every shell.
+        env_cols: The excluded environment columns.
+        singular_values: Singular values that defined each shell.
+        atom_indices: The fragment atoms the shells are centred on.
+
+    Raises:
+        ValueError: If ``c_full`` is not 2-D, or the column sets overlap or fall
+            outside ``c_full``.
+    """
+
+    c_full: FloatArray = field(repr=False)
+    occ_cols: IndexArray
+    shell_cols: tuple[IndexArray, ...]
+    remainder_cols: IndexArray
+    env_cols: IndexArray
+    singular_values: tuple[FloatArray, ...] = field(repr=False)
+    atom_indices: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        """Reject column sets that overlap or do not fit ``c_full``."""
+        xp = nbed.backend.xp
+        if xp.ndim(self.c_full) != 2:
+            raise ValueError("c_full must be a 2-D (nao, nmo) array")
+        groups = [self.occ_cols, *self.shell_cols, self.remainder_cols, self.env_cols]
+        cols = xp.concatenate([xp.asarray(g, dtype=xp.intp) for g in groups])
+        if len(xp.unique(cols)) != len(cols):
+            raise ValueError(
+                "occupied, shell, remainder and environment columns overlap")
+        if len(cols) and (cols.min() < 0 or cols.max() >= self.c_full.shape[1]):
+            raise ValueError("a column index lies outside c_full")
+
+    @property
+    def shell_sizes(self) -> tuple[int, ...]:
+        """Number of orbitals in each shell."""
+        return tuple(len(cols) for cols in self.shell_cols)
+
+    def mo_cas_idxs(self, n_shells: int, n_occ: int | None = None) -> IndexArray:
+        """Active columns: the frontier occupied orbitals plus the first shells.
+
+        Args:
+            n_shells: How many shells to include, from shell 0.
+            n_occ: How many occupied orbitals, counted down from the frontier.
+                ``None`` keeps them all.
+
+        Returns:
+            Column indices of :attr:`c_full`, occupied first.
+
+        Raises:
+            ValueError: If ``n_shells`` or ``n_occ`` is out of range.
+        """
+        if not 0 <= n_shells <= len(self.shell_cols):
+            raise ValueError(
+                f"n_shells must be in [0, {len(self.shell_cols)}], got {n_shells}")
+        n = self._n_occ(n_occ)
+        occ = self.occ_cols[len(self.occ_cols) - n:]
+        return nbed.backend.xp.concatenate(
+            [occ, *self.shell_cols[:n_shells]]).astype(nbed.backend.xp.intp)
+
+    def nelecas(self, n_occ: int | None = None) -> tuple[int, int]:
+        """``(na, nb)`` active electrons for :meth:`mo_cas_idxs` (closed shell).
+
+        Raises:
+            ValueError: If ``n_occ`` is out of range.
+        """
+        n = self._n_occ(n_occ)
+        return (n, n)
+
+    def _n_occ(self, n_occ: int | None) -> int:
+        n_total = len(self.occ_cols)
+        if n_occ is None:
+            return n_total
+        if not 0 <= n_occ <= n_total:
+            raise ValueError(f"n_occ must be in [0, {n_total}], got {n_occ}")
+        return int(n_occ)
+
+
+def _shell_split(
+    sigma: FloatArray, vecs: FloatArray, max_size: int, tol: float
+) -> tuple[FloatArray, FloatArray]:
+    """Split right singular vectors into span and kernel.
+
+    The span is the vectors with ``sigma > tol``, at most ``max_size`` of them.
+    ``sigma`` is in descending order and may be shorter than ``vecs`` has columns:
+    the vectors beyond it belong to the kernel.
+    """
+    size = int(min((sigma > tol).sum(), max_size))
+    return vecs[:, :size], vecs[:, size:]
+
+
+def concentric_localization(
+    mf: scf.hf.SCF,
+    atom_indices: Sequence[int],
+    env_cols: ArrayLike = (),
+    max_shells: int | None = None,
+    proj_basis: str | dict[str, str] | None = None,
+    tol: float = 1e-10,
+    semicanonical: bool = False,
+) -> CLSelection:
+    """Order the embedded virtual space in shells around the fragment atoms.
+
+    Concentric localization (Claudino and Mayhall, J. Chem. Theory Comput. 15, 6085
+    (2019)). It runs after embedding, on the embedded mean field, and leaves the
+    embedding untouched: only the choice of virtuals for a later correlated
+    calculation depends on it.
+
+    1. The virtuals ``C_vir`` are those of the working basis, i.e. the embedded
+       virtuals with the environment columns removed (after huzinaga embedding
+       they sit among the virtuals and would otherwise join a shell).
+    2. Shell 0: with ``C^A_vir = S_A^-1 S_PB,WB C_vir`` the virtuals in the projected
+       basis (the AOs of ``atom_indices`` in ``proj_basis``),
+       ``C^A_vir^T S_PB,WB C_vir = U Sigma V^T``. The right singular vectors with
+       ``Sigma > tol`` give shell 0, ``C_0 = C_vir V_span``, and the rest the kernel
+       ``C_0,k = C_vir V_ker``.
+    3. Shell ``n + 1``: with ``C_n`` every orbital built so far, the occupied
+       orbitals included, ``C_n^T F C_n,k = U_n Sigma_n V_n^T``; the new shell is
+       ``C_n,k V_n,span`` and the new kernel ``C_n,k V_n,ker``. As in the previous
+       Nbed implementation, no shell takes more orbitals than the projected basis
+       has functions on the fragment atoms. ``F`` is the
+       projector-free embedded Fock operator, ``hcore + veff``, since a huzinaga
+       ``get_fock`` carries the projector.
+    4. This continues until there is no kernel, or the kernel has a single
+       orbital, which is then appended as the final shell.
+
+    Because ``C_n`` includes the occupied orbitals, step 3 also sees the
+    occupied-virtual block of ``F``, which vanishes for a converged SCF (Brillouin's
+    theorem) but is in practice the SCF's residual gradient. Singular values no
+    larger than that block's 2-norm cannot be told apart from convergence error, so
+    in step 3 they count as zero together with those at or below ``tol``.
+
+    Two cases go beyond that procedure. If the kernel is not coupled to anything
+    built so far (an empty span), it cannot be reached and stays in
+    :attr:`CLSelection.remainder_cols`. ``max_shells`` optionally stops early, also
+    leaving the rest in the remainder.
+
+    Every shell is a rotation inside the environment-free virtual columns, so the
+    result stays orthonormal and orthogonal to the environment. The active space for
+    a CAS is the active occupied orbitals plus the first ``m`` shells, e.g.
+    ``get_mo_integrals(mf, cl.c_full, ..., mo_cas_idxs=cl.mo_cas_idxs(m))``.
+
+    Args:
+        mf: Converged embedded closed-shell mean field (HF or KS).
+        atom_indices: 0-based fragment atoms of the embedded molecule.
+        env_cols: Columns of ``mf`` carrying the environment, as returned by
+            ``build_emb_hf`` / ``build_emb_dft``.
+        max_shells: Optional limit on the number of shells after shell 0. ``None``
+            runs the procedure to completion.
+        proj_basis: Basis whose fragment AOs define the projected basis. Defaults
+            to the molecule's own (working) basis; a minimal basis such as
+            ``"minao"`` gives a smaller shell 0.
+        tol: Numerical zero for the singular values: those at or below it belong
+            to the kernel. For the Fock shells the SCF residual raises it, see
+            above.
+        semicanonical: Diagonalise the Fock operator within each shell, so its
+            orbitals carry orbital energies. The span of each shell is unchanged.
+
+    Returns:
+        A :class:`CLSelection`.
+
+    Raises:
+        NotImplementedError: For open-shell mean fields.
+    """
+    xp = nbed.backend.xp
+    mol = mf.mol
+    mo_coeff = xp.asarray(mf.mo_coeff)
+    mo_occ = xp.rint(xp.asarray(mf.mo_occ)).astype(int)
+    if mo_coeff.ndim != 2 or xp.any(mo_occ == 1):
+        raise NotImplementedError("concentric localization is closed shell only")
+
+    env = xp.asarray(env_cols, dtype=xp.intp)
+    occ_cols = xp.where(mo_occ > 0)[0].astype(xp.intp)
+    vir_safe = xp.setdiff1d(xp.where(mo_occ == 0)[0], env).astype(xp.intp)
+    c_vir = mo_coeff[:, vir_safe]
+
+    dm = (mo_coeff * mo_occ) @ mo_coeff.T
+    fock = xp.asarray(mf.get_hcore()) + xp.asarray(mf.get_veff(dm=dm))
+
+    # shell 0: overlap with the fragment AOs in the projection basis
+    p_ref, n_ref = fragment_valence_projector(
+        mol, atom_indices, ref_basis=mol.basis if proj_basis is None else proj_basis,
+        drop_core=False)
+    # C^A_vir^T S_PB,WB C_vir = C_vir^T S_cross S_A^-1 S_cross^T C_vir = U Sigma V^T
+    _, sigma, vt = xp.linalg.svd(c_vir.T @ p_ref @ c_vir)
+    span, ker = _shell_split(sigma, vt.T, n_ref, tol)
+    shells: list[FloatArray] = [c_vir @ span]
+    singular_values: list[FloatArray] = [sigma]
+    c_ker = c_vir @ ker
+    c_built = xp.concatenate([mo_coeff[:, occ_cols], shells[0]], axis=1)
+
+    # further shells: Fock coupling between everything built so far and the kernel.
+    # Couplings no larger than the occupied-virtual Fock block (zero for an exactly
+    # converged SCF) are convergence noise, not structure.
+    brillouin = mo_coeff[:, occ_cols].T @ fock @ c_vir
+    fock_tol = max(tol, float(xp.linalg.norm(brillouin, 2))) if brillouin.size else tol
+    n_built = 0
+    while max_shells is None or n_built < max_shells:
+        if c_ker.shape[1] == 0 or shells[-1].shape[1] == 0:
+            break
+        if c_ker.shape[1] == 1:
+            # a single kernel orbital has nothing left to decompose: it is appended as
+            # the final shell
+            shells.append(c_ker)
+            singular_values.append(xp.abs(c_built.T @ fock @ c_ker).max(axis=0))
+            c_ker = c_ker[:, :0]
+            break
+        _, sigma, vt = xp.linalg.svd(c_built.T @ fock @ c_ker)
+        span, ker = _shell_split(sigma, vt.T, n_ref, fock_tol)
+        singular_values.append(sigma)
+        if span.shape[1] == 0:
+            # nothing built so far couples to the kernel: it stays in the remainder
+            break
+        shells.append(c_ker @ span)
+        c_built = xp.concatenate([c_built, shells[-1]], axis=1)
+        c_ker = c_ker @ ker
+        n_built += 1
+
+    if semicanonical:
+        semi: list[FloatArray] = []
+        for block in shells:
+            if block.shape[1]:
+                _, vecs = xp.linalg.eigh(block.T @ fock @ block)
+                block = block @ vecs
+            semi.append(block)
+        shells = semi
+
+    c_full = mo_coeff.copy()
+    cols: list[IndexArray] = []
+    start = 0
+    for block in shells:
+        cols.append(vir_safe[start:start + block.shape[1]])
+        c_full[:, cols[-1]] = block
+        start += block.shape[1]
+    remainder_cols = vir_safe[start:]
+    c_full[:, remainder_cols] = c_ker
+
+    ovlp = xp.asarray(mf.get_ovlp())
+    assert xp.allclose(c_full.T @ ovlp @ c_full, xp.eye(c_full.shape[1]), atol=1e-8), \
+        "the concentric shells are not orthonormal"
+
+    return CLSelection(
+        c_full=c_full,
+        occ_cols=occ_cols,
+        shell_cols=tuple(c for c in cols if len(c)),
+        remainder_cols=remainder_cols,
+        env_cols=env,
+        singular_values=tuple(singular_values),
+        atom_indices=tuple(int(a) for a in atom_indices),
     )
 
 
