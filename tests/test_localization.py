@@ -1,4 +1,4 @@
-"""Tests for SPADE partitioning and ACE-of-SPADE."""
+"""Tests for SPADE partitioning, ACE-of-SPADE and concentric localization."""
 
 import numpy as np
 import pytest
@@ -15,6 +15,7 @@ from nbed.act_env_space import (
     spade_partition,
     spade_singular_values,
 )
+from nbed.cas_space import concentric_localization, run_casci
 from nbed.emb_scf import EmbedSCF
 
 CLOSED = ["water", "methanol", "formamide", "acetonitrile"]
@@ -180,3 +181,96 @@ def test_ace_along_bond_stretch():
         assert emb.mol_act.nelectron == 2 * result.n_act_occ
         e, *_ = emb.build_emb_dft(XC, proj_type="huz", warn=False)
         assert abs(e - mf.e_tot) < 1e-7
+
+
+##################################################################################
+############################ concentric localization #############################
+##################################################################################
+
+
+@pytest.mark.parametrize("name", CLOSED)
+@pytest.mark.parametrize("basis", ["sto-3g", "6-31g"])
+@pytest.mark.parametrize("proj", ["mu", "huz"])
+def test_concentric_shells(name, basis, proj):
+    """Shells are orthonormal, environment free and cover the virtual space."""
+    _, _, emb = spade_embedding(name, basis)
+    _, mf, _, env_cols, _ = emb.build_emb_hf(proj_type=proj, huz_level_shift=HUZ_SHIFT,
+                                             warn=False)
+    cl = concentric_localization(mf, MOLECULES[name][1], env_cols=env_cols)
+    S = mf.get_ovlp()
+    assert np.allclose(cl.c_full.T @ S @ cl.c_full, np.eye(cl.c_full.shape[1]),
+                       atol=1e-8)
+    span = cl.c_full @ cl.c_full.T @ S
+    assert np.allclose(span, mf.mo_coeff @ mf.mo_coeff.T @ S, atol=1e-8)
+
+    shell_cols = np.concatenate(cl.shell_cols) if cl.shell_cols else np.array([], int)
+    assert len(np.intersect1d(shell_cols, env_cols)) == 0
+    vir_safe = np.setdiff1d(np.where(mf.mo_occ == 0)[0], env_cols)
+    assert np.array_equal(np.sort(np.concatenate([shell_cols, cl.remainder_cols])),
+                          vir_safe)
+    # occupied and environment columns are untouched
+    assert np.allclose(cl.c_full[:, cl.occ_cols], mf.mo_coeff[:, cl.occ_cols])
+    assert np.allclose(cl.c_full[:, env_cols], mf.mo_coeff[:, env_cols])
+    # a shell holds at most as many orbitals as there are fragment AOs
+    n_frag_aos = sum(np.diff(mf.mol.aoslice_by_atom()[MOLECULES[name][1], 2:4], axis=1))
+    assert all(size <= int(n_frag_aos[0]) for size in cl.shell_sizes)
+
+
+def test_concentric_energy_converges_with_shells():
+    """CASCI over occupied + shells decreases with each shell to the full value."""
+    _, _, emb = spade_embedding("methanol", "6-31g")
+    _, mf, _, env_cols, _ = emb.build_emb_hf(proj_type="huz", huz_level_shift=HUZ_SHIFT,
+                                             warn=False)
+    cl = concentric_localization(mf, [0, 1], env_cols=env_cols, proj_basis="minao",
+                                 max_shells=10)
+    assert len(cl.shell_cols) >= 2
+    energies = []
+    for n in range(len(cl.shell_cols) + 1):
+        idx = cl.mo_cas_idxs(n, n_occ=2)
+        energies.append(run_casci(mf, len(idx), cl.nelecas(2), mo_coeff=cl.c_full,
+                                  mo_cas_idxs=idx).e_tot)
+    assert np.all(np.diff(energies) <= 1e-8)
+
+
+def test_concentric_options():
+    """max_shells keeps the set complete; semicanonical shells keep their span."""
+    _, _, emb = spade_embedding("methanol", "6-31g")
+    _, mf, _, env_cols, _ = emb.build_emb_hf(proj_type="huz", huz_level_shift=HUZ_SHIFT,
+                                             warn=False)
+    few = concentric_localization(mf, [0, 1], env_cols=env_cols, proj_basis="minao",
+                                  max_shells=0)
+    assert len(few.shell_cols) == 1 and len(few.remainder_cols) > 0
+    many = concentric_localization(mf, [0, 1], env_cols=env_cols, proj_basis="minao",
+                                   max_shells=10)
+    semi = concentric_localization(mf, [0, 1], env_cols=env_cols, proj_basis="minao",
+                                   max_shells=10, semicanonical=True)
+    S = mf.get_ovlp()
+    fock = mf.get_hcore() + mf.get_veff(dm=mf.make_rdm1())
+    for a, b in zip(many.shell_cols, semi.shell_cols):
+        assert np.array_equal(a, b)
+        ca, cb = many.c_full[:, a], semi.c_full[:, b]
+        assert np.allclose(ca @ ca.T @ S, cb @ cb.T @ S, atol=1e-8)
+        f = cb.T @ fock @ cb
+        assert np.allclose(f, np.diag(np.diag(f)), atol=1e-8)
+    with pytest.raises(ValueError):
+        many.mo_cas_idxs(len(many.shell_cols) + 1)
+    with pytest.raises(NotImplementedError):
+        concentric_localization(dft.ROKS(build_mol("methyl"), xc="lda").run(), [0])
+
+
+@pytest.mark.parametrize("name", ["water", "methanol"])
+def test_concentric_snapshot(snapshot, name):
+    """Shell structure and the CAS energy of the first shell."""
+    _, part, emb = spade_embedding(name, "6-31g")
+    _, mf, _, env_cols, _ = emb.build_emb_hf(proj_type="huz", huz_level_shift=HUZ_SHIFT,
+                                             warn=False)
+    cl = concentric_localization(mf, MOLECULES[name][1], env_cols=env_cols,
+                                 proj_basis="minao")
+    idx = cl.mo_cas_idxs(1, n_occ=2)
+    casci = run_casci(mf, len(idx), cl.nelecas(2), mo_coeff=cl.c_full, mo_cas_idxs=idx)
+    snapshot({
+        "spade_n_act_occ": part.n_act_occ,
+        "shell_sizes": cl.shell_sizes,
+        "n_remainder": len(cl.remainder_cols),
+        "casci_first_shell": casci.e_tot,
+    }, rtol=0, atol=1e-6)
