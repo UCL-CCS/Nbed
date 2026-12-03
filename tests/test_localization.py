@@ -69,6 +69,9 @@ def test_spade_singular_values(name, data):
     assert part.n_act_occ == largest_gap(sigma)
     occ = np.where(mf.mo_occ > 0)[0]
     assert np.array_equal(part.active_idxs, occ[:part.n_act_occ])
+    # SPADE partitions occupied orbitals only: every virtual is environment
+    assert np.all(mf.mo_occ[part.active_idxs] > 0)
+    assert np.all(np.isin(np.where(mf.mo_occ == 0)[0], part.env_idxs))
     assert np.array_equal(np.union1d(part.active_idxs, part.env_idxs),
                           np.arange(mf.mo_coeff.shape[1]))
 
@@ -80,10 +83,9 @@ def test_spade_singular_values(name, data):
 def test_spade_override_and_errors():
     """n_act_occ overrides the gap; bad requests and open shells are refused."""
     mf = global_ks("methanol")
-    part = spade_partition(mf, [0, 1], n_act_occ=2, n_vir_active=3)
+    part = spade_partition(mf, [0, 1], n_act_occ=2)
     assert part.n_act_occ == 2
-    assert (mf.mo_occ[part.active_idxs] > 0).sum() == 2
-    assert (mf.mo_occ[part.active_idxs] == 0).sum() == 3
+    assert np.array_equal(part.active_idxs, np.where(mf.mo_occ > 0)[0][:2])
     with pytest.raises(ValueError):
         spade_partition(mf, [0], n_act_occ=99)
     with pytest.raises(IndexError):
