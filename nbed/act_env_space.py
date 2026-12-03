@@ -5,7 +5,15 @@ helper functions for selecting which MO indices should be
 2. ENVIRONMENT
 to defined embedded SCF objects.
 """
+import logging
+import warnings
+from dataclasses import dataclass, field
+
+import numpy
+
 import nbed.backend as backend
+
+logger = logging.getLogger(__name__)
 
 
 ##################################################################################
@@ -185,3 +193,272 @@ def select_act_env_space(mf, atom_indices, n_occ_active, n_vir_active=None,
     active_idxs = backend.xp.concatenate([pick_occ, pick_vir])
     env_idxs = backend.xp.setdiff1d(backend.xp.arange(mo_coeff.shape[1]), active_idxs)
     return active_idxs, env_idxs, population, spread
+
+
+##################################################################################
+############### SPADE partitioning and ACE-of-SPADE along a path ################
+##################################################################################
+
+
+@dataclass
+class SpadePartition:
+    """A SPADE partition of a restricted mean field.
+
+    Attributes:
+        active_idxs: Indices of the fragment orbitals in :attr:`mo_coeff`, occupied
+            first.
+        env_idxs: Indices of the environment orbitals.
+        mo_coeff: ``(nao, nmo)`` orbitals whose occupied block is the SPADE rotation of
+            the input; virtual columns are unchanged. Pass this to ``EmbedSCF``.
+        singular_values: SPADE singular values of the occupied orbitals, descending.
+        n_act_occ: Number of occupied orbitals given to the fragment.
+    """
+
+    active_idxs: object
+    env_idxs: object
+    mo_coeff: object = field(repr=False)
+    singular_values: object
+    n_act_occ: int
+
+
+def _fragment_aos(mol, atom_indices):
+    ao_slices = mol.aoslice_by_atom()
+    aos = []
+    for index in atom_indices:
+        if not 0 <= index < mol.natm:
+            raise IndexError(
+                f"atom index {index} is outside the molecule, "
+                f"which has {mol.natm} atoms"
+            )
+        aos.extend(range(ao_slices[index, 2], ao_slices[index, 3]))
+    return aos
+
+
+def spade_singular_values(mf, atom_indices, mo_coeff=None):
+    """SPADE singular values and rotation of the occupied orbitals.
+
+    The occupied orbitals are symmetrically orthogonalised with ``S^(1/2)`` and the
+    rows belonging to the AOs of ``atom_indices`` are decomposed, following
+    Claudino and Mayhall, J. Chem. Theory Comput. 15, 1053 (2019).
+
+    Args:
+        mf: Converged restricted mean field.
+        atom_indices: 0-based indices of the fragment atoms, in any order.
+        mo_coeff: Orbitals to use instead of ``mf.mo_coeff``.
+
+    Returns:
+        Tuple ``(sigma, c_occ_rotated)``: the singular values, padded with zeros to
+        the number of occupied orbitals, and the rotated occupied orbitals ordered
+        to match them.
+    """
+    mol = mf.mol
+    mo_coeff = backend.xp.asarray(mf.mo_coeff if mo_coeff is None else mo_coeff)
+    if mo_coeff.ndim == 3:
+        raise ValueError(
+            "unrestricted orbitals are not supported; "
+            "pass a restricted (RHF/RKS) mean field"
+        )
+    mo_occ = backend.xp.asarray(mf.mo_occ)
+    if backend.xp.any(mo_occ == 1):
+        raise NotImplementedError("SPADE is only implemented for closed shells")
+    c_occ = mo_coeff[:, mo_occ > 0]
+
+    ovlp = backend.xp.asarray(mol.intor("int1e_ovlp"))
+    evals, evecs = backend.xp.linalg.eigh(ovlp)
+    s_half = (evecs * backend.xp.sqrt(backend.xp.clip(evals, 0.0, None))) @ evecs.T
+    rows = (s_half @ c_occ)[_fragment_aos(mol, atom_indices)]
+    _, sigma, vt = backend.xp.linalg.svd(rows)
+    n_occ = c_occ.shape[1]
+    sigma_full = backend.xp.zeros(n_occ)
+    sigma_full[: len(sigma)] = sigma
+    return sigma_full, c_occ @ vt.T
+
+
+def largest_gap(sigma):
+    """Number of orbitals before the largest drop in ``sigma``.
+
+    A single value, or values that are all equal (the fragment owns every orbital),
+    give ``len(sigma)``.
+    """
+    sigma = backend.xp.asarray(sigma)
+    if len(sigma) == 1:
+        return 1
+    gaps = sigma[:-1] - sigma[1:]
+    if backend.xp.allclose(gaps, 0.0):
+        return len(sigma)
+    return int(backend.xp.argmax(gaps)) + 1
+
+
+def spade_partition(mf, atom_indices, n_act_occ=None, n_vir_active=0,
+                    mo_coeff=None):
+    """Partition a closed-shell mean field into a fragment and environment by SPADE.
+
+    Args:
+        mf: Converged restricted, closed-shell mean field.
+        atom_indices: 0-based indices of the fragment atoms.
+        n_act_occ: Number of occupied fragment orbitals. Defaults to the largest
+            gap in the singular values; pass the value from :func:`ace_of_spade` to
+            keep the partition consistent along a reaction path.
+        n_vir_active: How many virtuals to label as fragment, chosen by their
+            Lowdin population on the fragment atoms. Only the labelling changes:
+            virtuals carry no density. Truncate the embedded virtual space with
+            ``cas_space.concentric_localization`` instead.
+        mo_coeff: Orbitals to use instead of ``mf.mo_coeff``.
+
+    Returns:
+        A :class:`SpadePartition`.
+
+    Raises:
+        ValueError: For unrestricted orbitals or an impossible orbital count.
+        NotImplementedError: For open shells.
+    """
+    mo_coeff = backend.xp.asarray(mf.mo_coeff if mo_coeff is None else mo_coeff)
+    sigma, c_occ_rot = spade_singular_values(mf, atom_indices, mo_coeff)
+    n_occ = c_occ_rot.shape[1]
+    if n_act_occ is None:
+        n_act_occ = largest_gap(sigma)
+    if not 0 < n_act_occ <= n_occ:
+        raise ValueError(f"n_act_occ must be in [1, {n_occ}], got {n_act_occ}")
+
+    mo_occ = backend.xp.asarray(mf.mo_occ)
+    occ = backend.xp.where(mo_occ > 0)[0]
+    vir = backend.xp.where(mo_occ == 0)[0]
+    if n_vir_active > len(vir):
+        raise ValueError(f"asked for {n_vir_active} virtuals but only {len(vir)} exist")
+
+    c_new = mo_coeff.copy()
+    c_new[:, occ] = c_occ_rot
+    _, population = lowdin_populations(mf.mol, c_new, atom_indices)
+    pick_vir = backend.xp.sort(
+        vir[backend.xp.argsort(-population[vir])[:n_vir_active]])
+    active_idxs = backend.xp.concatenate([occ[:n_act_occ], pick_vir])
+    env_idxs = backend.xp.setdiff1d(backend.xp.arange(c_new.shape[1]), active_idxs)
+    return SpadePartition(active_idxs, env_idxs, c_new, sigma, int(n_act_occ))
+
+
+def _ace_fit_function(i, amplitude, beta, mo_max):
+    """Scaled first derivative of the square root of a Fermi function.
+
+    The paper's form (Kolodzeiski & Stein) without ``amplitude`` integrates to 2 over
+    ``i``, while singular-value gaps sum to at most 1, so its height and width
+    cannot both follow the data; the free amplitude makes the fit well posed.
+    """
+    x = numpy.exp(numpy.clip(beta * (i - mo_max), -700, 700))
+    return amplitude * beta * x / (1 + x) ** 1.5
+
+
+@dataclass
+class ACEResult:
+    """Outcome of :func:`ace_of_spade`.
+
+    Attributes:
+        n_act_occ: Occupied fragment orbitals to use at every structure.
+        peaks: Fitted peak position (1-based MO index) at each structure.
+        mo_max_average: Mean of :attr:`peaks`.
+        singular_values: SPADE singular values at each structure.
+        fallback: Whether each structure fell back to its largest gap.
+    """
+
+    n_act_occ: int
+    peaks: list
+    mo_max_average: float
+    singular_values: list = field(repr=False)
+    fallback: list = field(default_factory=list)
+
+
+def ace_peak(sigma, peak="maximum"):
+    """Peak of the ACE-of-SPADE fit to one structure's singular-value gaps.
+
+    Fits ``Delta sigma(i) = sigma_i - sigma_(i+1)``, i the 1-based index of the last
+    orbital before the gap, with
+    ``A beta exp(beta (i - MO_max)) / (1 + exp(beta (i - MO_max)))^1.5``, following
+    Kolodzeiski and Stein, J. Chem. Theory Comput. 19, 6643 (2023). The amplitude
+    ``A`` is an addition to the printed form; see :func:`_ace_fit_function`.
+
+    Args:
+        sigma: SPADE singular values, descending.
+        peak: ``"maximum"`` returns the maximum of the fitted curve, which lies at
+            ``MO_max + ln(2) / beta``; ``"fit_parameter"`` returns ``MO_max`` itself,
+            which the paper describes as the peak position.
+
+    Returns:
+        Tuple ``(position, fell_back)``. With fewer than three gaps, or when the fit
+        fails, the position is the largest-gap index and ``fell_back`` is True.
+    """
+    from scipy.optimize import curve_fit
+
+    if peak not in ("maximum", "fit_parameter"):
+        raise ValueError(f"unknown peak convention {peak!r}")
+    sigma = numpy.asarray(sigma.get() if hasattr(sigma, "get") else sigma, dtype=float)
+    gap_index = float(largest_gap(sigma))
+    gaps = sigma[:-1] - sigma[1:]
+    if len(gaps) < 3:
+        return gap_index, True
+    i = numpy.arange(1, len(gaps) + 1, dtype=float)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            (_, beta, mo_max), _ = curve_fit(
+                _ace_fit_function, i, gaps,
+                p0=(max(gaps.max(), 1e-3) / 0.385, 1.0, gap_index),
+                bounds=([0.0, 1e-6, 0.0], [numpy.inf, numpy.inf, len(gaps) + 1.0]),
+                maxfev=20000)
+    except (RuntimeError, ValueError):
+        logger.warning("ACE-of-SPADE fit failed; using the largest gap instead")
+        return gap_index, True
+    if peak == "fit_parameter":
+        return float(mo_max), False
+    return float(mo_max + numpy.log(2.0) / beta), False
+
+
+def ace_of_spade(mfs, atom_indices, peak="maximum", mo_coeffs=None):
+    """Consistent fragment size along a reaction path (ACE-of-SPADE).
+
+    Runs SPADE at every structure, fits each structure's singular-value gaps with
+    :func:`ace_peak` and averages the peak positions. The fragment at every
+    structure is the first ``round(average)`` orbitals: with the gap index of
+    :func:`ace_peak` a single sharp gap after orbital ``n`` fits to a peak within half
+    an orbital of ``n``, so this reduces to SPADE's largest gap when the gap is clear
+    and unchanging. The fit function rises as ``exp(beta x)`` but decays as
+    ``exp(-beta x / 2)``, so gaps that rise gradually and then stop abruptly fit to a
+    peak up to one orbital below SPADE's choice. Pass the result to
+    :func:`spade_partition` as ``n_act_occ``.
+
+    Args:
+        mfs: Converged restricted, closed-shell mean fields along the path.
+        atom_indices: 0-based fragment atoms, the same at every structure.
+        peak: Peak convention, see :func:`ace_peak`.
+        mo_coeffs: Optional orbitals to use instead of each ``mf.mo_coeff``.
+
+    Returns:
+        An :class:`ACEResult`.
+
+    Raises:
+        ValueError: If the structures differ in basis size or electron count.
+    """
+    mfs = list(mfs)
+    if not mfs:
+        raise ValueError("ace_of_spade needs at least one structure")
+    shapes = {(numpy.shape(mf.mo_coeff), int((numpy.asarray(mf.mo_occ) > 0).sum()))
+              for mf in mfs}
+    if len(shapes) != 1:
+        raise ValueError(
+            "every structure must have the same number of AOs, MOs and occupied "
+            f"orbitals; got {sorted(shapes)}"
+        )
+    mo_coeffs = [None] * len(mfs) if mo_coeffs is None else list(mo_coeffs)
+
+    sigmas, peaks, fallback = [], [], []
+    for mf, c in zip(mfs, mo_coeffs):
+        sigma, _ = spade_singular_values(mf, atom_indices, c)
+        position, fell_back = ace_peak(sigma, peak)
+        if fell_back:
+            logger.warning("ACE-of-SPADE fell back to the largest gap for a structure")
+        sigmas.append(sigma)
+        peaks.append(position)
+        fallback.append(fell_back)
+
+    average = float(numpy.mean(peaks))
+    n_occ = shapes.pop()[1]
+    n_act = int(min(max(int(numpy.floor(average + 0.5)), 1), n_occ))
+    return ACEResult(n_act, peaks, average, sigmas, fallback)

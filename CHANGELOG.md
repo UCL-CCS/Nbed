@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Added
 - Property-based (`hypothesis`) and snapshot test suite.
+- SPADE partitioning and ACE-of-SPADE for reaction paths (closed shell).
 
 ### Fixed
 - `build_emb_hf` no longer overrides settings made by `scf_modify_function`, and partitions with fewer MOs than AOs now work.
