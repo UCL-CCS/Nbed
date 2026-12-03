@@ -293,7 +293,7 @@ def spade_singular_values(
         raise NotImplementedError("SPADE is only implemented for closed shells")
     c_occ = mo_coeff[:, mo_occ > 0]
 
-    ovlp = backend.xp.asarray(mol.intor("int1e_ovlp"))
+    ovlp = backend.xp.asarray(mf.get_ovlp())
     evals, evecs = backend.xp.linalg.eigh(ovlp)
     s_half = (evecs * backend.xp.sqrt(backend.xp.clip(evals, 0.0, None))) @ evecs.T
     rows = (s_half @ c_occ)[_fragment_aos(mol, atom_indices)]
