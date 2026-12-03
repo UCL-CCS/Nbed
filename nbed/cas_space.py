@@ -885,14 +885,11 @@ def concentric_localization(
     p_ref, n_ref = fragment_valence_projector(
         mol, atom_indices, ref_basis=mol.basis if proj_basis is None else proj_basis,
         drop_core=False)
-    weights, rot = xp.linalg.eigh(c_vir.T @ p_ref @ c_vir)
-    order = xp.argsort(-weights)
-    weights, rot = weights[order], rot[:, order]
-    # the matrix is symmetric positive semidefinite: its eigenvalues are Sigma
-    weights = xp.clip(weights, 0.0, None)
-    span, ker = _shell_split(weights, rot, n_ref, tol)
+    # C^A_vir^T S_PB,WB C_vir = C_vir^T S_cross S_A^-1 S_cross^T C_vir = U Sigma V^T
+    _, sigma, vt = xp.linalg.svd(c_vir.T @ p_ref @ c_vir)
+    span, ker = _shell_split(sigma, vt.T, n_ref, tol)
     shells: list[FloatArray] = [c_vir @ span]
-    singular_values: list[FloatArray] = [weights]
+    singular_values: list[FloatArray] = [sigma]
     c_ker = c_vir @ ker
     c_built = xp.concatenate([mo_coeff[:, occ_cols], shells[0]], axis=1)
 
