@@ -5,15 +5,29 @@ helper functions for selecting which MO indices should be
 2. ENVIRONMENT
 to defined embedded SCF objects.
 """
+from __future__ import annotations
+
 import logging
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import numpy
+from numpy.typing import ArrayLike, NDArray
 
 import nbed.backend as backend
 
+if TYPE_CHECKING:
+    from pyscf import gto, scf
+
 logger = logging.getLogger(__name__)
+
+# Annotations describe the NumPy (CPU) case: with the GPU backend these arrays are
+# CuPy arrays of the same shape and dtype.
+FloatArray: TypeAlias = NDArray[numpy.float64]
+IndexArray: TypeAlias = NDArray[numpy.intp]
+PeakConvention: TypeAlias = Literal["maximum", "fit_parameter"]
 
 
 ##################################################################################
@@ -200,7 +214,7 @@ def select_act_env_space(mf, atom_indices, n_occ_active, n_vir_active=None,
 ##################################################################################
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class SpadePartition:
     """A SPADE partition of a restricted mean field.
 
@@ -212,18 +226,31 @@ class SpadePartition:
             the input; virtual columns are unchanged. Pass this to ``EmbedSCF``.
         singular_values: SPADE singular values of the occupied orbitals, descending.
         n_act_occ: Number of occupied orbitals given to the fragment.
+
+    Raises:
+        ValueError: If the index sets overlap, ``n_act_occ`` is not positive or the
+            singular values are not a 1-D array.
     """
 
-    active_idxs: object
-    env_idxs: object
-    mo_coeff: object = field(repr=False)
-    singular_values: object
+    active_idxs: IndexArray
+    env_idxs: IndexArray
+    mo_coeff: FloatArray = field(repr=False)
+    singular_values: FloatArray
     n_act_occ: int
 
+    def __post_init__(self) -> None:
+        """Reject inconsistent partitions."""
+        if len(backend.xp.intersect1d(self.active_idxs, self.env_idxs)):
+            raise ValueError("active and environment indices overlap")
+        if self.n_act_occ < 1:
+            raise ValueError(f"n_act_occ must be positive, got {self.n_act_occ}")
+        if backend.xp.ndim(self.singular_values) != 1:
+            raise ValueError("singular_values must be a 1-D array")
 
-def _fragment_aos(mol, atom_indices):
+
+def _fragment_aos(mol: gto.Mole, atom_indices: Sequence[int]) -> list[int]:
     ao_slices = mol.aoslice_by_atom()
-    aos = []
+    aos: list[int] = []
     for index in atom_indices:
         if not 0 <= index < mol.natm:
             raise IndexError(
@@ -234,7 +261,11 @@ def _fragment_aos(mol, atom_indices):
     return aos
 
 
-def spade_singular_values(mf, atom_indices, mo_coeff=None):
+def spade_singular_values(
+    mf: scf.hf.SCF,
+    atom_indices: Sequence[int],
+    mo_coeff: FloatArray | None = None,
+) -> tuple[FloatArray, FloatArray]:
     """SPADE singular values and rotation of the occupied orbitals.
 
     The occupied orbitals are symmetrically orthogonalised with ``S^(1/2)`` and the
@@ -274,7 +305,7 @@ def spade_singular_values(mf, atom_indices, mo_coeff=None):
     return sigma_full, c_occ @ vt.T
 
 
-def largest_gap(sigma):
+def largest_gap(sigma: ArrayLike) -> int:
     """Number of orbitals before the largest drop in ``sigma``.
 
     A single value, or values that are all equal (the fragment owns every orbital),
@@ -289,8 +320,13 @@ def largest_gap(sigma):
     return int(backend.xp.argmax(gaps)) + 1
 
 
-def spade_partition(mf, atom_indices, n_act_occ=None, n_vir_active=0,
-                    mo_coeff=None):
+def spade_partition(
+    mf: scf.hf.SCF,
+    atom_indices: Sequence[int],
+    n_act_occ: int | None = None,
+    n_vir_active: int = 0,
+    mo_coeff: FloatArray | None = None,
+) -> SpadePartition:
     """Partition a closed-shell mean field into a fragment and environment by SPADE.
 
     Args:
@@ -331,12 +367,22 @@ def spade_partition(mf, atom_indices, n_act_occ=None, n_vir_active=0,
     _, population = lowdin_populations(mf.mol, c_new, atom_indices)
     pick_vir = backend.xp.sort(
         vir[backend.xp.argsort(-population[vir])[:n_vir_active]])
-    active_idxs = backend.xp.concatenate([occ[:n_act_occ], pick_vir])
-    env_idxs = backend.xp.setdiff1d(backend.xp.arange(c_new.shape[1]), active_idxs)
-    return SpadePartition(active_idxs, env_idxs, c_new, sigma, int(n_act_occ))
+    active_idxs = backend.xp.concatenate([occ[:n_act_occ], pick_vir]).astype(
+        backend.xp.intp)
+    env_idxs = backend.xp.setdiff1d(
+        backend.xp.arange(c_new.shape[1]), active_idxs).astype(backend.xp.intp)
+    return SpadePartition(
+        active_idxs=active_idxs,
+        env_idxs=env_idxs,
+        mo_coeff=c_new,
+        singular_values=sigma,
+        n_act_occ=int(n_act_occ),
+    )
 
 
-def _ace_fit_function(i, amplitude, beta, mo_max):
+def _ace_fit_function(
+    i: FloatArray, amplitude: float, beta: float, mo_max: float
+) -> FloatArray:
     """Scaled first derivative of the square root of a Fermi function.
 
     The paper's form (Kolodzeiski & Stein) without ``amplitude`` integrates to 2 over
@@ -347,7 +393,7 @@ def _ace_fit_function(i, amplitude, beta, mo_max):
     return amplitude * beta * x / (1 + x) ** 1.5
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class ACEResult:
     """Outcome of :func:`ace_of_spade`.
 
@@ -357,16 +403,28 @@ class ACEResult:
         mo_max_average: Mean of :attr:`peaks`.
         singular_values: SPADE singular values at each structure.
         fallback: Whether each structure fell back to its largest gap.
+
+    Raises:
+        ValueError: If the per-structure fields differ in length.
     """
 
     n_act_occ: int
-    peaks: list
+    peaks: tuple[float, ...]
     mo_max_average: float
-    singular_values: list = field(repr=False)
-    fallback: list = field(default_factory=list)
+    singular_values: tuple[FloatArray, ...] = field(repr=False)
+    fallback: tuple[bool, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Reject per-structure fields of different lengths."""
+        lengths = {len(self.peaks), len(self.singular_values), len(self.fallback)}
+        if len(lengths) != 1:
+            raise ValueError(
+                "peaks, singular_values and fallback need one entry per structure")
 
 
-def ace_peak(sigma, peak="maximum"):
+def ace_peak(
+    sigma: ArrayLike, peak: PeakConvention = "maximum"
+) -> tuple[float, bool]:
     """Peak of the ACE-of-SPADE fit to one structure's singular-value gaps.
 
     Fits ``Delta sigma(i) = sigma_i - sigma_(i+1)``, i the 1-based index of the last
@@ -389,20 +447,22 @@ def ace_peak(sigma, peak="maximum"):
 
     if peak not in ("maximum", "fit_parameter"):
         raise ValueError(f"unknown peak convention {peak!r}")
-    sigma = numpy.asarray(sigma.get() if hasattr(sigma, "get") else sigma, dtype=float)
-    gap_index = float(largest_gap(sigma))
-    gaps = sigma[:-1] - sigma[1:]
+    values = numpy.asarray(
+        sigma.get() if hasattr(sigma, "get") else sigma, dtype=numpy.float64)
+    gap_index = float(largest_gap(values))
+    gaps = values[:-1] - values[1:]
     if len(gaps) < 3:
         return gap_index, True
     i = numpy.arange(1, len(gaps) + 1, dtype=float)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            (_, beta, mo_max), _ = curve_fit(
+            fit = curve_fit(
                 _ace_fit_function, i, gaps,
                 p0=(max(gaps.max(), 1e-3) / 0.385, 1.0, gap_index),
                 bounds=([0.0, 1e-6, 0.0], [numpy.inf, numpy.inf, len(gaps) + 1.0]),
                 maxfev=20000)
+        _, beta, mo_max = (float(v) for v in fit[0])
     except (RuntimeError, ValueError):
         logger.warning("ACE-of-SPADE fit failed; using the largest gap instead")
         return gap_index, True
@@ -411,7 +471,12 @@ def ace_peak(sigma, peak="maximum"):
     return float(mo_max + numpy.log(2.0) / beta), False
 
 
-def ace_of_spade(mfs, atom_indices, peak="maximum", mo_coeffs=None):
+def ace_of_spade(
+    mfs: Sequence[scf.hf.SCF],
+    atom_indices: Sequence[int],
+    peak: PeakConvention = "maximum",
+    mo_coeffs: Sequence[FloatArray | None] | None = None,
+) -> ACEResult:
     """Consistent fragment size along a reaction path (ACE-of-SPADE).
 
     Runs SPADE at every structure, fits each structure's singular-value gaps with
@@ -436,20 +501,25 @@ def ace_of_spade(mfs, atom_indices, peak="maximum", mo_coeffs=None):
     Raises:
         ValueError: If the structures differ in basis size or electron count.
     """
-    mfs = list(mfs)
     if not mfs:
         raise ValueError("ace_of_spade needs at least one structure")
-    shapes = {(numpy.shape(mf.mo_coeff), int((numpy.asarray(mf.mo_occ) > 0).sum()))
+    shapes = {(numpy.asarray(mf.mo_coeff).shape,
+               int((numpy.asarray(mf.mo_occ) > 0).sum()))
               for mf in mfs}
     if len(shapes) != 1:
         raise ValueError(
             "every structure must have the same number of AOs, MOs and occupied "
             f"orbitals; got {sorted(shapes)}"
         )
-    mo_coeffs = [None] * len(mfs) if mo_coeffs is None else list(mo_coeffs)
+    coeffs: Sequence[FloatArray | None] = (
+        [None] * len(mfs) if mo_coeffs is None else mo_coeffs)
+    if len(coeffs) != len(mfs):
+        raise ValueError("mo_coeffs needs one entry per structure")
 
-    sigmas, peaks, fallback = [], [], []
-    for mf, c in zip(mfs, mo_coeffs):
+    sigmas: list[FloatArray] = []
+    peaks: list[float] = []
+    fallback: list[bool] = []
+    for mf, c in zip(mfs, coeffs, strict=True):
         sigma, _ = spade_singular_values(mf, atom_indices, c)
         position, fell_back = ace_peak(sigma, peak)
         if fell_back:
@@ -461,4 +531,10 @@ def ace_of_spade(mfs, atom_indices, peak="maximum", mo_coeffs=None):
     average = float(numpy.mean(peaks))
     n_occ = shapes.pop()[1]
     n_act = int(min(max(int(numpy.floor(average + 0.5)), 1), n_occ))
-    return ACEResult(n_act, peaks, average, sigmas, fallback)
+    return ACEResult(
+        n_act_occ=n_act,
+        peaks=tuple(peaks),
+        mo_max_average=average,
+        singular_values=tuple(sigmas),
+        fallback=tuple(fallback),
+    )

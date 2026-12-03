@@ -1,3 +1,11 @@
+from types import ModuleType
+
+# Set by set_backend below: numpy or cupy, pyscf or gpu4pyscf, and whether the GPU is used.
+xp: ModuleType
+pyscf: ModuleType
+USING_GPU: bool
+
+
 def get_array_backend(use_gpu=False):
     if use_gpu:
         try:
