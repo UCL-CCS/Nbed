@@ -268,9 +268,16 @@ def test_concentric_shells(name, basis, proj):
     # occupied and environment columns are untouched
     assert np.allclose(cl.c_full[:, cl.occ_cols], mf.mo_coeff[:, cl.occ_cols])
     assert np.allclose(cl.c_full[:, env_cols], mf.mo_coeff[:, env_cols])
-    # a shell holds at most as many orbitals as there are fragment AOs
+    # no shell holds more orbitals than there are fragment AOs (the span cap)
     n_frag_aos = sum(np.diff(mf.mol.aoslice_by_atom()[MOLECULES[name][1], 2:4], axis=1))
     assert all(size <= int(n_frag_aos[0]) for size in cl.shell_sizes)
+    # run to completion, the shells reach every virtual coupled to the fragment:
+    # whatever is left has no Fock coupling to anything built
+    if len(cl.remainder_cols):
+        fock = mf.get_hcore() + mf.get_veff(dm=mf.make_rdm1())
+        built = np.concatenate([cl.occ_cols, *cl.shell_cols])
+        coupling = cl.c_full[:, built].T @ fock @ cl.c_full[:, cl.remainder_cols]
+        assert np.abs(coupling).max() < 1e-8
 
 
 def test_concentric_energy_converges_with_shells():

@@ -784,6 +784,12 @@ class CLSelection:
 def _shell_split(
     sigma: FloatArray, vecs: FloatArray, max_size: int, tol: float
 ) -> tuple[FloatArray, FloatArray]:
+    """Split right singular vectors into span and kernel.
+
+    The span is the vectors with ``sigma > tol``, at most ``max_size`` of them.
+    ``sigma`` is in descending order and may be shorter than ``vecs`` has columns:
+    the vectors beyond it belong to the kernel.
+    """
     size = int(min((sigma > tol).sum(), max_size))
     return vecs[:, :size], vecs[:, size:]
 
@@ -792,7 +798,7 @@ def concentric_localization(
     mf: scf.hf.SCF,
     atom_indices: Sequence[int],
     env_cols: ArrayLike = (),
-    max_shells: int = 4,
+    max_shells: int | None = None,
     proj_basis: str | dict[str, str] | None = None,
     tol: float = 1e-10,
     semicanonical: bool = False,
@@ -800,33 +806,57 @@ def concentric_localization(
     """Order the embedded virtual space in shells around the fragment atoms.
 
     Concentric localization (Claudino and Mayhall, J. Chem. Theory Comput. 15, 6085
-    (2019)), as in the previous Nbed ``ConcentricLocalizer``. Shell 0 is the part of
-    the virtual space that projects onto the AOs of ``atom_indices`` in
-    ``proj_basis``. Each further shell is the part of the remaining virtuals that
-    the Fock operator couples to every orbital built so far, found by an SVD; the
-    leftover virtuals are kept at the end, so the orbital set stays complete.
-    Truncating after a few shells gives a compact, systematically improvable
-    virtual space for a CAS, e.g. ``get_mo_integrals(mf, cl.c_full, ...,
-    mo_cas_idxs=cl.mo_cas_idxs(n))``.
+    (2019)). It runs after embedding, on the embedded mean field, and leaves the
+    embedding untouched: only the choice of virtuals for a later correlated
+    calculation depends on it.
 
-    Environment columns are excluded, as everywhere in this module: after huzinaga
-    embedding they sit among the virtuals and would otherwise join a shell. The
-    Fock operator is the projector-free embedded one, ``hcore + veff``, because a
-    huzinaga ``get_fock`` carries the projector.
+    1. The virtuals ``C_vir`` are those of the working basis, i.e. the embedded
+       virtuals with the environment columns removed (after huzinaga embedding
+       they sit among the virtuals and would otherwise join a shell).
+    2. Shell 0: with ``C^A_vir = S_A^-1 S_PB,WB C_vir`` the virtuals in the projected
+       basis (the AOs of ``atom_indices`` in ``proj_basis``),
+       ``C^A_vir^T S_PB,WB C_vir = U Sigma V^T``. The right singular vectors with
+       ``Sigma > tol`` give shell 0, ``C_0 = C_vir V_span``, and the rest the kernel
+       ``C_0,k = C_vir V_ker``.
+    3. Shell ``n + 1``: with ``C_n`` every orbital built so far, the occupied
+       orbitals included, ``C_n^T F C_n,k = U_n Sigma_n V_n^T``; the new shell is
+       ``C_n,k V_n,span`` and the new kernel ``C_n,k V_n,ker``. As in the previous
+       Nbed implementation, no shell takes more orbitals than the projected basis
+       has functions on the fragment atoms. ``F`` is the
+       projector-free embedded Fock operator, ``hcore + veff``, since a huzinaga
+       ``get_fock`` carries the projector.
+    4. This continues until there is no kernel, or the kernel has a single
+       orbital, which is then appended as the final shell.
+
+    Because ``C_n`` includes the occupied orbitals, step 3 also sees the
+    occupied-virtual block of ``F``, which vanishes for a converged SCF (Brillouin's
+    theorem) but is in practice the SCF's residual gradient. Singular values no
+    larger than that block's 2-norm cannot be told apart from convergence error, so
+    in step 3 they count as zero together with those at or below ``tol``.
+
+    Two cases go beyond that procedure. If the kernel is not coupled to anything
+    built so far (an empty span), it cannot be reached and stays in
+    :attr:`CLSelection.remainder_cols`. ``max_shells`` optionally stops early, also
+    leaving the rest in the remainder.
 
     Every shell is a rotation inside the environment-free virtual columns, so the
-    result stays orthonormal and orthogonal to the environment.
+    result stays orthonormal and orthogonal to the environment. The active space for
+    a CAS is the active occupied orbitals plus the first ``m`` shells, e.g.
+    ``get_mo_integrals(mf, cl.c_full, ..., mo_cas_idxs=cl.mo_cas_idxs(m))``.
 
     Args:
         mf: Converged embedded closed-shell mean field (HF or KS).
         atom_indices: 0-based fragment atoms of the embedded molecule.
         env_cols: Columns of ``mf`` carrying the environment, as returned by
             ``build_emb_hf`` / ``build_emb_dft``.
-        max_shells: Largest shell index to build after shell 0.
-        proj_basis: Basis whose fragment AOs define shell 0. Defaults to the
-            molecule's own basis, as in the previous implementation; a minimal
-            basis such as ``"minao"`` gives a smaller shell 0.
-        tol: Singular values at or below this end a shell.
+        max_shells: Optional limit on the number of shells after shell 0. ``None``
+            runs the procedure to completion.
+        proj_basis: Basis whose fragment AOs define the projected basis. Defaults
+            to the molecule's own (working) basis; a minimal basis such as
+            ``"minao"`` gives a smaller shell 0.
+        tol: Numerical zero for the singular values: those at or below it belong
+            to the kernel. For the Fock shells the SCF residual raises it, see
+            above.
         semicanonical: Diagonalise the Fock operator within each shell, so its
             orbitals carry orbital energies. The span of each shell is unchanged.
 
@@ -858,31 +888,40 @@ def concentric_localization(
     weights, rot = xp.linalg.eigh(c_vir.T @ p_ref @ c_vir)
     order = xp.argsort(-weights)
     weights, rot = weights[order], rot[:, order]
-    span, ker = _shell_split(xp.clip(weights, 0.0, None), rot, n_ref, tol)
+    # the matrix is symmetric positive semidefinite: its eigenvalues are Sigma
+    weights = xp.clip(weights, 0.0, None)
+    span, ker = _shell_split(weights, rot, n_ref, tol)
     shells: list[FloatArray] = [c_vir @ span]
-    singular_values: list[FloatArray] = [xp.sqrt(xp.clip(weights, 0.0, None))]
+    singular_values: list[FloatArray] = [weights]
     c_ker = c_vir @ ker
     c_built = xp.concatenate([mo_coeff[:, occ_cols], shells[0]], axis=1)
 
-    # further shells: Fock coupling between everything built so far and the kernel
-    for _ in range(max_shells):
+    # further shells: Fock coupling between everything built so far and the kernel.
+    # Couplings no larger than the occupied-virtual Fock block (zero for an exactly
+    # converged SCF) are convergence noise, not structure.
+    brillouin = mo_coeff[:, occ_cols].T @ fock @ c_vir
+    fock_tol = max(tol, float(xp.linalg.norm(brillouin, 2))) if brillouin.size else tol
+    n_built = 0
+    while max_shells is None or n_built < max_shells:
         if c_ker.shape[1] == 0 or shells[-1].shape[1] == 0:
             break
         if c_ker.shape[1] == 1:
-            # a single orbital has nothing left to decompose: it is the last shell
+            # a single kernel orbital has nothing left to decompose: it is appended as
+            # the final shell
             shells.append(c_ker)
             singular_values.append(xp.abs(c_built.T @ fock @ c_ker).max(axis=0))
             c_ker = c_ker[:, :0]
             break
         _, sigma, vt = xp.linalg.svd(c_built.T @ fock @ c_ker)
-        vecs = vt.T
-        span, ker = _shell_split(sigma, vecs, n_ref, tol)
+        span, ker = _shell_split(sigma, vt.T, n_ref, fock_tol)
         singular_values.append(sigma)
         if span.shape[1] == 0:
+            # nothing built so far couples to the kernel: it stays in the remainder
             break
         shells.append(c_ker @ span)
         c_built = xp.concatenate([c_built, shells[-1]], axis=1)
         c_ker = c_ker @ ker
+        n_built += 1
 
     if semicanonical:
         semi: list[FloatArray] = []
