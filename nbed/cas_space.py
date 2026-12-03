@@ -72,7 +72,9 @@ from __future__ import annotations
 
 import copy
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from pyscf import gto, mcscf
 
@@ -83,7 +85,18 @@ from pyscf import mp
 
 
 
-from .act_env_space import describe_orbital, lowdin_populations, orbital_spread
+from numpy.typing import ArrayLike
+
+from .act_env_space import (
+    FloatArray,
+    IndexArray,
+    describe_orbital,
+    lowdin_populations,
+    orbital_spread,
+)
+
+if TYPE_CHECKING:
+    from pyscf import scf
 
 ##################################################################################
 ############### stage 1: where the fragment's valence space lives ################
@@ -681,7 +694,7 @@ def select_cas_by_mp2_no(mf, atom_indices, n_cas_vir, n_cas_occ=None, n_pool=Non
 ##################################################################################
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class CLSelection:
     """Virtual orbitals of an embedded mean field ordered by concentric shells.
 
@@ -696,22 +709,39 @@ class CLSelection:
         env_cols: The excluded environment columns.
         singular_values: Singular values that defined each shell.
         atom_indices: The fragment atoms the shells are centred on.
+
+    Raises:
+        ValueError: If ``c_full`` is not 2-D, or the column sets overlap or fall
+            outside ``c_full``.
     """
 
-    c_full: nbed.backend.xp.ndarray = field(repr=False)
-    occ_cols: nbed.backend.xp.ndarray
-    shell_cols: list
-    remainder_cols: nbed.backend.xp.ndarray
-    env_cols: nbed.backend.xp.ndarray
-    singular_values: list = field(repr=False)
-    atom_indices: nbed.backend.xp.ndarray = field(default=None, repr=False)
+    c_full: FloatArray = field(repr=False)
+    occ_cols: IndexArray
+    shell_cols: tuple[IndexArray, ...]
+    remainder_cols: IndexArray
+    env_cols: IndexArray
+    singular_values: tuple[FloatArray, ...] = field(repr=False)
+    atom_indices: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        """Reject column sets that overlap or do not fit ``c_full``."""
+        xp = nbed.backend.xp
+        if xp.ndim(self.c_full) != 2:
+            raise ValueError("c_full must be a 2-D (nao, nmo) array")
+        groups = [self.occ_cols, *self.shell_cols, self.remainder_cols, self.env_cols]
+        cols = xp.concatenate([xp.asarray(g, dtype=xp.intp) for g in groups])
+        if len(xp.unique(cols)) != len(cols):
+            raise ValueError(
+                "occupied, shell, remainder and environment columns overlap")
+        if len(cols) and (cols.min() < 0 or cols.max() >= self.c_full.shape[1]):
+            raise ValueError("a column index lies outside c_full")
 
     @property
-    def shell_sizes(self):
+    def shell_sizes(self) -> tuple[int, ...]:
         """Number of orbitals in each shell."""
-        return [len(cols) for cols in self.shell_cols]
+        return tuple(len(cols) for cols in self.shell_cols)
 
-    def mo_cas_idxs(self, n_shells, n_occ=None):
+    def mo_cas_idxs(self, n_shells: int, n_occ: int | None = None) -> IndexArray:
         """Active columns: the frontier occupied orbitals plus the first shells.
 
         Args:
@@ -721,27 +751,52 @@ class CLSelection:
 
         Returns:
             Column indices of :attr:`c_full`, occupied first.
+
+        Raises:
+            ValueError: If ``n_shells`` or ``n_occ`` is out of range.
         """
         if not 0 <= n_shells <= len(self.shell_cols):
             raise ValueError(
                 f"n_shells must be in [0, {len(self.shell_cols)}], got {n_shells}")
-        occ = self.occ_cols if n_occ is None else self.occ_cols[len(self.occ_cols) - n_occ:]
-        vir = [cols for cols in self.shell_cols[:n_shells]]
-        return nbed.backend.xp.concatenate([occ] + vir).astype(int)
+        n = self._n_occ(n_occ)
+        occ = self.occ_cols[len(self.occ_cols) - n:]
+        return nbed.backend.xp.concatenate(
+            [occ, *self.shell_cols[:n_shells]]).astype(nbed.backend.xp.intp)
 
-    def nelecas(self, n_occ=None):
-        """``(na, nb)`` active electrons for :meth:`mo_cas_idxs` (closed shell)."""
-        n = len(self.occ_cols) if n_occ is None else n_occ
+    def nelecas(self, n_occ: int | None = None) -> tuple[int, int]:
+        """``(na, nb)`` active electrons for :meth:`mo_cas_idxs` (closed shell).
+
+        Raises:
+            ValueError: If ``n_occ`` is out of range.
+        """
+        n = self._n_occ(n_occ)
         return (n, n)
 
+    def _n_occ(self, n_occ: int | None) -> int:
+        n_total = len(self.occ_cols)
+        if n_occ is None:
+            return n_total
+        if not 0 <= n_occ <= n_total:
+            raise ValueError(f"n_occ must be in [0, {n_total}], got {n_occ}")
+        return int(n_occ)
 
-def _shell_split(sigma, vecs, max_size, tol):
+
+def _shell_split(
+    sigma: FloatArray, vecs: FloatArray, max_size: int, tol: float
+) -> tuple[FloatArray, FloatArray]:
     size = int(min((sigma > tol).sum(), max_size))
     return vecs[:, :size], vecs[:, size:]
 
 
-def concentric_localization(mf, atom_indices, env_cols=(), max_shells=4,
-                            proj_basis=None, tol=1e-10, semicanonical=False):
+def concentric_localization(
+    mf: scf.hf.SCF,
+    atom_indices: Sequence[int],
+    env_cols: ArrayLike = (),
+    max_shells: int = 4,
+    proj_basis: str | dict[str, str] | None = None,
+    tol: float = 1e-10,
+    semicanonical: bool = False,
+) -> CLSelection:
     """Order the embedded virtual space in shells around the fragment atoms.
 
     Concentric localization (Claudino and Mayhall, J. Chem. Theory Comput. 15, 6085
@@ -788,12 +843,12 @@ def concentric_localization(mf, atom_indices, env_cols=(), max_shells=4,
     if mo_coeff.ndim != 2 or xp.any(mo_occ == 1):
         raise NotImplementedError("concentric localization is closed shell only")
 
-    env_cols = xp.asarray(env_cols, dtype=int)
-    occ_cols = xp.where(mo_occ > 0)[0]
-    vir_safe = xp.setdiff1d(xp.where(mo_occ == 0)[0], env_cols)
+    env = xp.asarray(env_cols, dtype=xp.intp)
+    occ_cols = xp.where(mo_occ > 0)[0].astype(xp.intp)
+    vir_safe = xp.setdiff1d(xp.where(mo_occ == 0)[0], env).astype(xp.intp)
     c_vir = mo_coeff[:, vir_safe]
 
-    dm = mf.make_rdm1()
+    dm = (mo_coeff * mo_occ) @ mo_coeff.T
     fock = xp.asarray(mf.get_hcore()) + xp.asarray(mf.get_veff(dm=dm))
 
     # shell 0: overlap with the fragment AOs in the projection basis
@@ -804,8 +859,8 @@ def concentric_localization(mf, atom_indices, env_cols=(), max_shells=4,
     order = xp.argsort(-weights)
     weights, rot = weights[order], rot[:, order]
     span, ker = _shell_split(xp.clip(weights, 0.0, None), rot, n_ref, tol)
-    shells = [c_vir @ span]
-    singular_values = [xp.sqrt(xp.clip(weights, 0.0, None))]
+    shells: list[FloatArray] = [c_vir @ span]
+    singular_values: list[FloatArray] = [xp.sqrt(xp.clip(weights, 0.0, None))]
     c_ker = c_vir @ ker
     c_built = xp.concatenate([mo_coeff[:, occ_cols], shells[0]], axis=1)
 
@@ -830,7 +885,7 @@ def concentric_localization(mf, atom_indices, env_cols=(), max_shells=4,
         c_ker = c_ker @ ker
 
     if semicanonical:
-        semi = []
+        semi: list[FloatArray] = []
         for block in shells:
             if block.shape[1]:
                 _, vecs = xp.linalg.eigh(block.T @ fock @ block)
@@ -839,7 +894,7 @@ def concentric_localization(mf, atom_indices, env_cols=(), max_shells=4,
         shells = semi
 
     c_full = mo_coeff.copy()
-    cols = []
+    cols: list[IndexArray] = []
     start = 0
     for block in shells:
         cols.append(vir_safe[start:start + block.shape[1]])
@@ -855,11 +910,11 @@ def concentric_localization(mf, atom_indices, env_cols=(), max_shells=4,
     return CLSelection(
         c_full=c_full,
         occ_cols=occ_cols,
-        shell_cols=[c for c in cols if len(c)],
+        shell_cols=tuple(c for c in cols if len(c)),
         remainder_cols=remainder_cols,
-        env_cols=env_cols,
-        singular_values=singular_values,
-        atom_indices=xp.asarray(atom_indices),
+        env_cols=env,
+        singular_values=tuple(singular_values),
+        atom_indices=tuple(int(a) for a in atom_indices),
     )
 
 

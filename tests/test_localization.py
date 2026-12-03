@@ -19,7 +19,7 @@ from nbed.act_env_space import (
     spade_partition,
     spade_singular_values,
 )
-from nbed.cas_space import concentric_localization, run_casci
+from nbed.cas_space import CLSelection, concentric_localization, run_casci
 from nbed.emb_scf import EmbedSCF
 
 CLOSED = ["water", "methanol", "formamide", "acetonitrile"]
@@ -313,6 +313,34 @@ def test_concentric_options():
         many.mo_cas_idxs(len(many.shell_cols) + 1)
     with pytest.raises(NotImplementedError):
         concentric_localization(dft.ROKS(build_mol("methyl"), xc="lda").run(), [0])
+
+
+def test_cl_selection_is_frozen_and_validated():
+    """Selections cannot be modified, and inconsistent ones are refused."""
+    _, _, emb = spade_embedding("methanol", "6-31g")
+    _, mf, _, env_cols, _ = emb.build_emb_hf(proj_type="huz", huz_level_shift=HUZ_SHIFT,
+                                             warn=False)
+    cl = concentric_localization(mf, [0, 1], env_cols=env_cols, proj_basis="minao")
+    assert isinstance(cl.shell_cols, tuple) and isinstance(cl.shell_sizes, tuple)
+    assert cl.atom_indices == (0, 1)
+    assert cl.mo_cas_idxs(1).dtype == np.intp
+    assert cl.mo_cas_idxs(0, n_occ=0).size == 0
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        cl.shell_cols = ()
+    with pytest.raises(ValueError, match="n_occ"):
+        cl.nelecas(len(cl.occ_cols) + 1)
+    with pytest.raises(ValueError, match="n_occ"):
+        cl.mo_cas_idxs(1, n_occ=-1)
+
+    good = dict(c_full=np.eye(5), occ_cols=np.array([0, 1]),
+                shell_cols=(np.array([2]),), remainder_cols=np.array([3]),
+                env_cols=np.array([4]), singular_values=(np.ones(1),),
+                atom_indices=(0,))
+    CLSelection(**good)
+    for bad in (dict(c_full=np.ones(5)), dict(remainder_cols=np.array([2])),
+                dict(env_cols=np.array([5]))):
+        with pytest.raises(ValueError):
+            CLSelection(**(good | bad))
 
 
 @pytest.mark.parametrize("name", ["water", "methanol"])
