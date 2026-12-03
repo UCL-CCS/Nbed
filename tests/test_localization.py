@@ -5,16 +5,17 @@ import dataclasses
 import numpy as np
 import pytest
 from conftest import HUZ_SHIFT, MOLECULES, XC, build_mol, global_ks
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from pyscf import dft, gto
 
 from nbed.act_env_space import (
     ACEResult,
+    OccupationFit,
     SpadePartition,
-    _ace_fit_function,
     ace_of_spade,
     ace_peak,
+    fit_occupations,
     largest_gap,
     spade_partition,
     spade_singular_values,
@@ -133,69 +134,91 @@ def test_spade_embedding_is_exact(name, proj):
 ##################################################################################
 
 
-@settings(max_examples=50)
-@given(st.floats(0.5, 5.0), st.floats(4.0, 20.0), st.integers(30, 40))
-def test_ace_fit_recovers_peak(beta, mo_max, n):
-    """Gaps generated from the fit function give back their peak.
+def fermi_sigma(beta, m, n):
+    """Singular values whose squares are exactly the Fermi occupations."""
+    i = np.arange(1, n + 1, dtype=float)
+    return 1.0 / np.sqrt(1.0 + np.exp(beta * (i - m)))
 
-    Much sharper peaks leave a single non-zero gap, from which the continuous peak
-    position is not identifiable (only the rounded orbital count is).
-    """
-    i = np.arange(1, n, dtype=float)
-    gaps = _ace_fit_function(i, 0.5, beta, mo_max)
-    sigma = np.concatenate([[1.0], 1.0 - np.cumsum(gaps)])
-    position, fell_back = ace_peak(sigma)
-    assert not fell_back
-    assert abs(position - (mo_max + np.log(2) / beta)) < 1e-4
-    literal, _ = ace_peak(sigma, peak="fit_parameter")
-    assert abs(literal - mo_max) < 1e-4
+
+@settings(max_examples=100)
+@given(st.floats(0.2, 8.0), st.floats(2.0, 18.0), st.integers(20, 40))
+def test_occupation_fit_is_exact_on_its_model(beta, m, n):
+    """The closed-form fit recovers beta and m from model singular values."""
+    sigma = fermi_sigma(beta, m, n)
+    fit = fit_occupations(sigma)
+    assert fit is not None
+    assert np.isclose(fit.beta, beta, rtol=1e-6)
+    assert np.isclose(fit.m, m, rtol=1e-6, atol=1e-6)
+    assert np.isclose(fit.steepest, m + np.log(2) / beta)
+    # the fitted gaps are the derivative of sqrt(Fermi): they peak at `steepest`
+    assume(fit.steepest < n - 1)
+    x = np.linspace(1, n, 200001)
+    u = np.exp(beta * (x - m))
+    assert abs(x[np.argmax(u / (1 + u) ** 1.5)] - fit.steepest) < 1e-3
+
+
+def test_ace_peak_rules():
+    """The peak stays within the observed gaps, and no fit means the largest gap."""
+    # model transition far beyond the last orbital: clipped to the last gap
+    assert ace_peak(fermi_sigma(0.5, 30.0, 6))[0] == 5.5
+    # a clean gap after orbital 3 (values exactly 1 and 0) has nothing to fit
+    position, fit = ace_peak([1.0, 1.0, 1.0, 0.0, 0.0])
+    assert fit is None and position == 3.5
+    assert ace_peak([0.8])[0] == 1.5
+    # increasing values cannot be a Fermi edge
+    assert fit_occupations([0.2, 0.5, 0.9]) is None
 
 
 def test_ace_result_is_frozen_and_validated():
     """ACE results are immutable tuples with one entry per structure."""
     result = ace_of_spade([global_ks("water")] * 2, [0])
-    assert isinstance(result.peaks, tuple) and isinstance(result.fallback, tuple)
-    assert len(result.singular_values) == 2
+    assert isinstance(result.peaks, tuple) and isinstance(result.fits, tuple)
+    assert len(result.singular_values) == len(result.fallback) == 2
     with pytest.raises(dataclasses.FrozenInstanceError):
         result.n_act_occ = 1
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        OccupationFit(beta=1.0, m=2.0).beta = 3.0
     with pytest.raises(ValueError, match="one entry per structure"):
         ACEResult(n_act_occ=1, peaks=(1.0, 2.0), mo_max_average=1.5,
-                  singular_values=(np.ones(2),), fallback=(False, False))
+                  singular_values=(np.ones(2),), fallback=(False, False),
+                  fits=(None, None))
     with pytest.raises(ValueError, match="one entry per structure"):
         ace_of_spade([global_ks("water")] * 2, [0], mo_coeffs=[None])
 
 
-def test_ace_fallback_and_errors():
-    """Too few gaps fall back to the largest gap; bad input is refused."""
-    assert ace_peak([1.0, 0.4, 0.3]) == (1.0, True)
-    with pytest.raises(ValueError):
-        ace_peak([1.0, 0.5, 0.2, 0.1], peak="median")
+def test_ace_errors():
+    """Empty paths and structures of different sizes are refused."""
     with pytest.raises(ValueError):
         ace_of_spade([], [0])
     with pytest.raises(ValueError, match="same number"):
         ace_of_spade([global_ks("water"), global_ks("methanol")], [0])
 
 
-@pytest.mark.parametrize("name, atoms, exact", [
-    ("water", [0], True), ("water", [0, 1], True), ("methanol", [0, 1], True),
-    ("formamide", [1], False), ("formamide", [2, 4, 5], False),
-])
+@pytest.mark.parametrize("name, atoms", [("water", [0, 1]), ("methanol", [0, 1]),
+                                         ("formamide", [2, 4, 5]),
+                                         ("acetonitrile", [1, 2])])
 @pytest.mark.parametrize("basis", ["sto-3g", "6-31g"])
-def test_ace_matches_spade_for_one_structure(name, atoms, exact, basis):
-    """For one repeated structure ACE lands on, or next to, SPADE's largest gap.
-
-    The fit function rises as exp(beta x) but decays as exp(-beta x / 2), so a gap
-    distribution with the opposite skew (a gradual rise and then a cliff, as for
-    the formamide fragments) pulls the peak up to one orbital away.
-    """
+def test_ace_matches_spade_for_a_clear_gap(name, atoms, basis):
+    """For one repeated structure with a clear gap, ACE gives SPADE's choice."""
     mf = global_ks(name, basis)
     result = ace_of_spade([mf] * 3, atoms)
-    n_spade = spade_partition(mf, atoms).n_act_occ
-    if exact:
-        assert result.n_act_occ == n_spade
-    assert abs(result.n_act_occ - n_spade) <= 1
-    assert np.allclose(result.peaks, result.peaks[0])
+    assert result.n_act_occ == spade_partition(mf, atoms).n_act_occ
+    assert len(set(result.peaks)) == 1
     assert not any(result.fallback)
+
+
+@pytest.mark.parametrize("name, atoms", [("water", [0, 1]), ("methanol", [0, 1]),
+                                         ("formamide", [1])])
+def test_ace_peak_is_stable(name, atoms):
+    """Round-off-sized changes to the singular values barely move the peak.
+
+    The fit is linear least squares, so the peak depends smoothly on the data.
+    """
+    sigma = np.asarray(spade_singular_values(global_ks(name, "6-31g"), atoms)[0])
+    position, _ = ace_peak(sigma)
+    for sign in (1, -1):
+        nudged = sigma + sign * 1e-12 * np.arange(len(sigma))[::-1]
+        assert abs(ace_peak(nudged)[0] - position) < 1e-6
 
 
 def test_ace_along_bond_stretch():

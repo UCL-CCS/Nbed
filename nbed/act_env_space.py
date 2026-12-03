@@ -8,10 +8,10 @@ to defined embedded SCF objects.
 from __future__ import annotations
 
 import logging
-import warnings
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
 import numpy
 from numpy.typing import ArrayLike, NDArray
@@ -27,7 +27,6 @@ logger = logging.getLogger(__name__)
 # CuPy arrays of the same shape and dtype.
 FloatArray: TypeAlias = NDArray[numpy.float64]
 IndexArray: TypeAlias = NDArray[numpy.intp]
-PeakConvention: TypeAlias = Literal["maximum", "fit_parameter"]
 
 
 ##################################################################################
@@ -374,17 +373,69 @@ def spade_partition(
     )
 
 
-def _ace_fit_function(
-    i: FloatArray, amplitude: float, beta: float, mo_max: float
-) -> FloatArray:
-    """Scaled first derivative of the square root of a Fermi function.
+@dataclass(frozen=True, slots=True)
+class OccupationFit:
+    """Fermi-like fit of one structure's SPADE singular values.
 
-    The paper's form (Kolodzeiski & Stein) without ``amplitude`` integrates to 2 over
-    ``i``, while singular-value gaps sum to at most 1, so its height and width
-    cannot both follow the data; the free amplitude makes the fit well posed.
+    The squared singular values behave like occupations,
+    ``sigma_i^2 = 1 / (1 + exp(beta (i - m)))`` with ``i`` the 1-based orbital index,
+    so ``m`` is where an orbital is half on the fragment and ``1 / beta`` is the width
+    of the transition.
+
+    Attributes:
+        beta: Steepness of the transition, positive.
+        m: Orbital coordinate at which ``sigma^2 = 1/2``.
     """
-    x = numpy.exp(numpy.clip(beta * (i - mo_max), -700, 700))
-    return amplitude * beta * x / (1 + x) ** 1.5
+
+    beta: float
+    m: float
+
+    @property
+    def steepest(self) -> float:
+        """Orbital coordinate at which the singular values fall fastest.
+
+        ``-d sigma / d i = (beta / 2) u / (1 + u)^1.5`` with ``u = exp(beta (i - m))``,
+        the derivative of the square root of the Fermi function, peaks at ``u = 2``.
+        """
+        return self.m + math.log(2.0) / self.beta
+
+
+def fit_occupations(sigma: ArrayLike) -> OccupationFit | None:
+    """Fit ``sigma_i^2 = 1 / (1 + exp(beta (i - m)))`` in closed form.
+
+    The model is linear after a transform: ``log(1 / sigma_i^2 - 1) = beta i - beta m``,
+    so ``beta`` and ``m`` follow from a weighted linear least-squares fit, with no
+    starting guess, bounds or iteration. The weights ``(sigma^2 (1 - sigma^2))^2`` make
+    this the first-order equivalent of least squares on the occupations themselves:
+    the transform stretches errors by ``1 / (sigma^2 (1 - sigma^2))``. Orbitals with
+    ``sigma^2`` of exactly 0 or 1 carry no information about the transition and have
+    zero weight; values within round-off of them get a correspondingly tiny one.
+
+    Args:
+        sigma: SPADE singular values, descending, one per occupied orbital.
+
+    Returns:
+        The fit, or ``None`` when fewer than two orbitals lie strictly inside the
+        transition or the fitted values do not decrease (``beta <= 0``).
+    """
+    occ = numpy.asarray(
+        sigma.get() if hasattr(sigma, "get") else sigma, dtype=numpy.float64) ** 2
+    index = numpy.arange(1, len(occ) + 1, dtype=numpy.float64)
+    inside = (occ > 0.0) & (occ < 1.0)
+    if inside.sum() < 2:
+        return None
+    occ, index = occ[inside], index[inside]
+    logit = numpy.log((1.0 - occ) / occ)
+    weight = (occ * (1.0 - occ)) ** 2
+    index_mean = numpy.average(index, weights=weight)
+    logit_mean = numpy.average(logit, weights=weight)
+    spread = float(numpy.sum(weight * (index - index_mean) ** 2))
+    if spread == 0.0:
+        return None
+    beta = float(numpy.sum(weight * (index - index_mean) * (logit - logit_mean)) / spread)
+    if not beta > 0.0:
+        return None
+    return OccupationFit(beta=beta, m=float(index_mean - logit_mean / beta))
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,10 +444,12 @@ class ACEResult:
 
     Attributes:
         n_act_occ: Occupied fragment orbitals to use at every structure.
-        peaks: Fitted peak position (1-based MO index) at each structure.
+        peaks: Orbital coordinate of the steepest fall in the singular values at each
+            structure, within the range spanned by its gaps.
         mo_max_average: Mean of :attr:`peaks`.
         singular_values: SPADE singular values at each structure.
         fallback: Whether each structure fell back to its largest gap.
+        fits: The occupation fit at each structure, ``None`` where it fell back.
 
     Raises:
         ValueError: If the per-structure fields differ in length.
@@ -407,93 +460,75 @@ class ACEResult:
     mo_max_average: float
     singular_values: tuple[FloatArray, ...] = field(repr=False)
     fallback: tuple[bool, ...] = ()
+    fits: tuple[OccupationFit | None, ...] = ()
 
     def __post_init__(self) -> None:
         """Reject per-structure fields of different lengths."""
-        lengths = {len(self.peaks), len(self.singular_values), len(self.fallback)}
+        lengths = {len(self.peaks), len(self.singular_values), len(self.fallback),
+                   len(self.fits)}
         if len(lengths) != 1:
             raise ValueError(
-                "peaks, singular_values and fallback need one entry per structure")
+                "peaks, singular_values, fallback and fits need one entry per structure")
 
 
-def ace_peak(
-    sigma: ArrayLike, peak: PeakConvention = "maximum"
-) -> tuple[float, bool]:
-    """Peak of the ACE-of-SPADE fit to one structure's singular-value gaps.
+def ace_peak(sigma: ArrayLike) -> tuple[float, OccupationFit | None]:
+    """Where one structure's singular values fall fastest, on the orbital axis.
 
-    Fits ``Delta sigma(i) = sigma_i - sigma_(i+1)``, i the 1-based index of the last
-    orbital before the gap, with
-    ``A beta exp(beta (i - MO_max)) / (1 + exp(beta (i - MO_max)))^1.5``, following
-    Kolodzeiski and Stein, J. Chem. Theory Comput. 19, 6643 (2023). The amplitude
-    ``A`` is an addition to the printed form; see :func:`_ace_fit_function`.
+    Fits the occupations with :func:`fit_occupations`; the fitted gaps
+    ``Delta sigma`` are then the derivative of the square root of a Fermi function,
+    as in Kolodzeiski and Stein, J. Chem. Theory Comput. 19, 6643 (2023), and their
+    maximum is :attr:`OccupationFit.steepest`. Gap ``i`` (between orbitals ``i`` and
+    ``i + 1``) sits at ``i + 1/2`` on this axis, so a clean gap after orbital ``n``
+    gives a peak near ``n + 1/2``. The maximum is taken over the gaps that exist, i.e.
+    the peak is kept within ``[1.5, n_occ - 0.5]``.
 
     Args:
         sigma: SPADE singular values, descending.
-        peak: ``"maximum"`` returns the maximum of the fitted curve, which lies at
-            ``MO_max + ln(2) / beta``; ``"fit_parameter"`` returns ``MO_max`` itself,
-            which the paper describes as the peak position.
 
     Returns:
-        Tuple ``(position, fell_back)``. With fewer than three gaps, or when the fit
-        fails, the position is the largest-gap index and ``fell_back`` is True.
+        Tuple ``(position, fit)``. Without a usable fit (``fit`` is ``None``) the
+        position is SPADE's largest gap, ``largest_gap(sigma) + 1/2``.
     """
-    from scipy.optimize import curve_fit
-
-    if peak not in ("maximum", "fit_parameter"):
-        raise ValueError(f"unknown peak convention {peak!r}")
-    values = numpy.asarray(
-        sigma.get() if hasattr(sigma, "get") else sigma, dtype=numpy.float64)
-    gap_index = float(largest_gap(values))
-    gaps = values[:-1] - values[1:]
-    if len(gaps) < 3:
-        return gap_index, True
-    i = numpy.arange(1, len(gaps) + 1, dtype=float)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            fit = curve_fit(
-                _ace_fit_function, i, gaps,
-                p0=(max(gaps.max(), 1e-3) / 0.385, 1.0, gap_index),
-                bounds=([0.0, 1e-6, 0.0], [numpy.inf, numpy.inf, len(gaps) + 1.0]),
-                maxfev=20000)
-        _, beta, mo_max = (float(v) for v in fit[0])
-    except (RuntimeError, ValueError):
-        logger.warning("ACE-of-SPADE fit failed; using the largest gap instead")
-        return gap_index, True
-    if peak == "fit_parameter":
-        return float(mo_max), False
-    return float(mo_max + numpy.log(2.0) / beta), False
+    values = numpy.asarray(sigma.get() if hasattr(sigma, "get") else sigma,
+                           dtype=numpy.float64)
+    fit = fit_occupations(values)
+    if fit is None or len(values) < 2:
+        return largest_gap(values) + 0.5, None
+    return min(max(fit.steepest, 1.5), len(values) - 0.5), fit
 
 
 def ace_of_spade(
     mfs: Sequence[scf.hf.SCF],
     atom_indices: Sequence[int],
-    peak: PeakConvention = "maximum",
     mo_coeffs: Sequence[FloatArray | None] | None = None,
 ) -> ACEResult:
     """Consistent fragment size along a reaction path (ACE-of-SPADE).
 
-    Runs SPADE at every structure, fits each structure's singular-value gaps with
-    :func:`ace_peak` and averages the peak positions. The fragment at every
-    structure is the first ``round(average)`` orbitals: with the gap index of
-    :func:`ace_peak` a single sharp gap after orbital ``n`` fits to a peak within half
-    an orbital of ``n``, so this reduces to SPADE's largest gap when the gap is clear
-    and unchanging. The fit function rises as ``exp(beta x)`` but decays as
-    ``exp(-beta x / 2)``, so gaps that rise gradually and then stop abruptly fit to a
-    peak up to one orbital below SPADE's choice. Pass the result to
-    :func:`spade_partition` as ``n_act_occ``.
+    Kolodzeiski and Stein, J. Chem. Theory Comput. 19, 6643 (2023):
+
+    1. run SPADE at every structure;
+    2. fit its singular values with :func:`fit_occupations` (closed form), whose
+       gaps are the derivative of the square root of a Fermi function;
+    3. find where each fit falls fastest (:func:`ace_peak`), average over the
+       structures and round down.
+
+    A clean, unchanging gap after orbital ``n`` gives peaks near ``n + 1/2`` and so
+    ``n``, SPADE's own choice. Where the singular values change gradually the
+    result can differ from SPADE's largest gap; that is the point, since it is the
+    same at every structure. Pass the result to :func:`spade_partition` as
+    ``n_act_occ``.
 
     Args:
         mfs: Converged restricted, closed-shell mean fields along the path.
         atom_indices: 0-based fragment atoms, the same at every structure.
-        peak: Peak convention, see :func:`ace_peak`.
         mo_coeffs: Optional orbitals to use instead of each ``mf.mo_coeff``.
 
     Returns:
         An :class:`ACEResult`.
 
     Raises:
-        ValueError: If the structures differ in basis size or electron count.
+        ValueError: If the structures differ in basis size or electron count, or
+            ``mo_coeffs`` has the wrong length.
     """
     if not mfs:
         raise ValueError("ace_of_spade needs at least one structure")
@@ -512,23 +547,24 @@ def ace_of_spade(
 
     sigmas: list[FloatArray] = []
     peaks: list[float] = []
-    fallback: list[bool] = []
+    fits: list[OccupationFit | None] = []
     for mf, c in zip(mfs, coeffs, strict=True):
         sigma, _ = spade_singular_values(mf, atom_indices, c)
-        position, fell_back = ace_peak(sigma, peak)
-        if fell_back:
+        position, fit = ace_peak(sigma)
+        if fit is None:
             logger.warning("ACE-of-SPADE fell back to the largest gap for a structure")
         sigmas.append(sigma)
         peaks.append(position)
-        fallback.append(fell_back)
+        fits.append(fit)
 
     average = float(numpy.mean(peaks))
     n_occ = shapes.pop()[1]
-    n_act = int(min(max(int(numpy.floor(average + 0.5)), 1), n_occ))
+    n_act = min(max(math.floor(average), 1), n_occ)
     return ACEResult(
         n_act_occ=n_act,
         peaks=tuple(peaks),
         mo_max_average=average,
         singular_values=tuple(sigmas),
-        fallback=tuple(fallback),
+        fallback=tuple(fit is None for fit in fits),
+        fits=tuple(fits),
     )
