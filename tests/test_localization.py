@@ -1,5 +1,7 @@
 """Tests for SPADE partitioning and ACE-of-SPADE."""
 
+import dataclasses
+
 import numpy as np
 import pytest
 from conftest import HUZ_SHIFT, MOLECULES, XC, build_mol, global_ks
@@ -8,6 +10,8 @@ from hypothesis import strategies as st
 from pyscf import dft, gto
 
 from nbed.act_env_space import (
+    ACEResult,
+    SpadePartition,
     _ace_fit_function,
     ace_of_spade,
     ace_peak,
@@ -98,6 +102,21 @@ def test_largest_gap_edge_cases():
     assert largest_gap([1.0, 0.9, 0.2, 0.1]) == 2
 
 
+def test_spade_partition_is_frozen_and_validated():
+    """Partitions cannot be modified, and inconsistent ones are refused."""
+    part = spade_partition(global_ks("water"), [0])
+    assert part.active_idxs.dtype == np.intp and part.env_idxs.dtype == np.intp
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        part.n_act_occ = 1
+    good = dict(active_idxs=np.array([0, 1]), env_idxs=np.array([2, 3]),
+                mo_coeff=np.eye(4), singular_values=np.array([1.0, 0.5]), n_act_occ=2)
+    SpadePartition(**good)
+    for bad in (dict(env_idxs=np.array([1, 2])), dict(n_act_occ=0),
+                dict(singular_values=np.eye(2))):
+        with pytest.raises(ValueError):
+            SpadePartition(**(good | bad))
+
+
 @pytest.mark.parametrize("name", CLOSED)
 @pytest.mark.parametrize("proj", ["mu", "huz"])
 def test_spade_embedding_is_exact(name, proj):
@@ -128,6 +147,20 @@ def test_ace_fit_recovers_peak(beta, mo_max, n):
     assert abs(position - (mo_max + np.log(2) / beta)) < 1e-4
     literal, _ = ace_peak(sigma, peak="fit_parameter")
     assert abs(literal - mo_max) < 1e-4
+
+
+def test_ace_result_is_frozen_and_validated():
+    """ACE results are immutable tuples with one entry per structure."""
+    result = ace_of_spade([global_ks("water")] * 2, [0])
+    assert isinstance(result.peaks, tuple) and isinstance(result.fallback, tuple)
+    assert len(result.singular_values) == 2
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.n_act_occ = 1
+    with pytest.raises(ValueError, match="one entry per structure"):
+        ACEResult(n_act_occ=1, peaks=(1.0, 2.0), mo_max_average=1.5,
+                  singular_values=(np.ones(2),), fallback=(False, False))
+    with pytest.raises(ValueError, match="one entry per structure"):
+        ace_of_spade([global_ks("water")] * 2, [0], mo_coeffs=[None])
 
 
 def test_ace_fallback_and_errors():
