@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SPADE partitioning and ACE-of-SPADE for reaction paths (closed shell).
 - Concentric localization of embedded virtual orbitals (closed shell).
 - Restored the publication notebook (`notebooks/publications/`) reproducing Ralli *et al.*, Phys. Rev. A 109, 022418 (2024), using the current API.
+- Companion notebook comparing SPADE and ACE-of-SPADE, with and without concentric localization, for water dissociation in 6-31G.
 
 ### Fixed
 - `build_emb_hf` no longer overrides settings made by `scf_modify_function`, and partitions with fewer MOs than AOs now work.
