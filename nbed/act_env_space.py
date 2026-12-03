@@ -219,9 +219,9 @@ class SpadePartition:
     """A SPADE partition of a restricted mean field.
 
     Attributes:
-        active_idxs: Indices of the fragment orbitals in :attr:`mo_coeff`, occupied
-            first.
-        env_idxs: Indices of the environment orbitals.
+        active_idxs: Indices of the occupied fragment orbitals in :attr:`mo_coeff`.
+        env_idxs: Indices of every other orbital: the occupied environment and all
+            virtuals.
         mo_coeff: ``(nao, nmo)`` orbitals whose occupied block is the SPADE rotation of
             the input; virtual columns are unchanged. Pass this to ``EmbedSCF``.
         singular_values: SPADE singular values of the occupied orbitals, descending.
@@ -324,10 +324,15 @@ def spade_partition(
     mf: scf.hf.SCF,
     atom_indices: Sequence[int],
     n_act_occ: int | None = None,
-    n_vir_active: int = 0,
     mo_coeff: FloatArray | None = None,
 ) -> SpadePartition:
     """Partition a closed-shell mean field into a fragment and environment by SPADE.
+
+    SPADE partitions the occupied orbitals only. Every virtual is labelled
+    environment, which in ``EmbedSCF`` affects nothing but column bookkeeping:
+    virtuals carry no density. Choose the fragment's virtual space after embedding,
+    with ``cas_space.concentric_localization``, ``cas_space.select_cas_by_mp2_no``
+    or ``cas_space.cas_columns_excluding_env``.
 
     Args:
         mf: Converged restricted, closed-shell mean field.
@@ -335,10 +340,6 @@ def spade_partition(
         n_act_occ: Number of occupied fragment orbitals. Defaults to the largest
             gap in the singular values; pass the value from :func:`ace_of_spade` to
             keep the partition consistent along a reaction path.
-        n_vir_active: How many virtuals to label as fragment, chosen by their
-            Lowdin population on the fragment atoms. Only the labelling changes:
-            virtuals carry no density. Truncate the embedded virtual space with
-            ``cas_space.concentric_localization`` instead.
         mo_coeff: Orbitals to use instead of ``mf.mo_coeff``.
 
     Returns:
@@ -358,17 +359,10 @@ def spade_partition(
 
     mo_occ = backend.xp.asarray(mf.mo_occ)
     occ = backend.xp.where(mo_occ > 0)[0]
-    vir = backend.xp.where(mo_occ == 0)[0]
-    if n_vir_active > len(vir):
-        raise ValueError(f"asked for {n_vir_active} virtuals but only {len(vir)} exist")
 
     c_new = mo_coeff.copy()
     c_new[:, occ] = c_occ_rot
-    _, population = lowdin_populations(mf.mol, c_new, atom_indices)
-    pick_vir = backend.xp.sort(
-        vir[backend.xp.argsort(-population[vir])[:n_vir_active]])
-    active_idxs = backend.xp.concatenate([occ[:n_act_occ], pick_vir]).astype(
-        backend.xp.intp)
+    active_idxs = occ[:n_act_occ].astype(backend.xp.intp)
     env_idxs = backend.xp.setdiff1d(
         backend.xp.arange(c_new.shape[1]), active_idxs).astype(backend.xp.intp)
     return SpadePartition(
