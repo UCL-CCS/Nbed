@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/ARCHITECTURE.md` describing the embedding pipeline.
 - Property-based and snapshot test suite.
 - `nbed.grad`: prototype nuclear gradients for mu and Huzinaga embedding, including WF-in-DFT from externally supplied active-space RDMs.
+- SPADE partitioning, ACE-of-SPADE for reaction paths and concentric localization of virtuals (closed shell).
 
 ### Fixed
 - `build_emb_hf` no longer overrides settings made by `scf_modify_function`, and partitions with fewer MOs than AOs now work.

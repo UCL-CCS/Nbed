@@ -676,6 +676,193 @@ def select_cas_by_mp2_no(mf, atom_indices, n_cas_vir, n_cas_occ=None, n_pool=Non
     )
 
 
+##################################################################################
+############## concentric localization of the embedded virtuals ##################
+##################################################################################
+
+
+@dataclass
+class CLSelection:
+    """Virtual orbitals of an embedded mean field ordered by concentric shells.
+
+    Attributes:
+        c_full: ``(nao, nmo)`` orbitals spanning what the embedded mean field spans.
+            Occupied and environment columns are unchanged; the environment-free
+            virtual columns hold the shells in order, then the remainder. Pass this
+            as ``act_emb_C`` to ``EmbedSCF.get_mo_integrals``.
+        occ_cols: Columns of the occupied orbitals.
+        shell_cols: One array of columns per shell, shell 0 first.
+        remainder_cols: Environment-free virtual columns left outside every shell.
+        env_cols: The excluded environment columns.
+        singular_values: Singular values that defined each shell.
+        atom_indices: The fragment atoms the shells are centred on.
+    """
+
+    c_full: nbed.backend.xp.ndarray = field(repr=False)
+    occ_cols: nbed.backend.xp.ndarray
+    shell_cols: list
+    remainder_cols: nbed.backend.xp.ndarray
+    env_cols: nbed.backend.xp.ndarray
+    singular_values: list = field(repr=False)
+    atom_indices: nbed.backend.xp.ndarray = field(default=None, repr=False)
+
+    @property
+    def shell_sizes(self):
+        """Number of orbitals in each shell."""
+        return [len(cols) for cols in self.shell_cols]
+
+    def mo_cas_idxs(self, n_shells, n_occ=None):
+        """Active columns: the frontier occupied orbitals plus the first shells.
+
+        Args:
+            n_shells: How many shells to include, from shell 0.
+            n_occ: How many occupied orbitals, counted down from the frontier.
+                ``None`` keeps them all.
+
+        Returns:
+            Column indices of :attr:`c_full`, occupied first.
+        """
+        if not 0 <= n_shells <= len(self.shell_cols):
+            raise ValueError(
+                f"n_shells must be in [0, {len(self.shell_cols)}], got {n_shells}")
+        occ = self.occ_cols if n_occ is None else self.occ_cols[len(self.occ_cols) - n_occ:]
+        vir = [cols for cols in self.shell_cols[:n_shells]]
+        return nbed.backend.xp.concatenate([occ] + vir).astype(int)
+
+    def nelecas(self, n_occ=None):
+        """``(na, nb)`` active electrons for :meth:`mo_cas_idxs` (closed shell)."""
+        n = len(self.occ_cols) if n_occ is None else n_occ
+        return (n, n)
+
+
+def _shell_split(sigma, vecs, max_size, tol):
+    size = int(min((sigma > tol).sum(), max_size))
+    return vecs[:, :size], vecs[:, size:]
+
+
+def concentric_localization(mf, atom_indices, env_cols=(), max_shells=4,
+                            proj_basis=None, tol=1e-10, semicanonical=False):
+    """Order the embedded virtual space in shells around the fragment atoms.
+
+    Concentric localization (Claudino and Mayhall, J. Chem. Theory Comput. 15, 6085
+    (2019)), as in the previous Nbed ``ConcentricLocalizer``. Shell 0 is the part of
+    the virtual space that projects onto the AOs of ``atom_indices`` in
+    ``proj_basis``. Each further shell is the part of the remaining virtuals that
+    the Fock operator couples to every orbital built so far, found by an SVD; the
+    leftover virtuals are kept at the end, so the orbital set stays complete.
+    Truncating after a few shells gives a compact, systematically improvable
+    virtual space for a CAS, e.g. ``get_mo_integrals(mf, cl.c_full, ...,
+    mo_cas_idxs=cl.mo_cas_idxs(n))``.
+
+    Environment columns are excluded, as everywhere in this module: after huzinaga
+    embedding they sit among the virtuals and would otherwise join a shell. The
+    Fock operator is the projector-free embedded one, ``hcore + veff``, because a
+    huzinaga ``get_fock`` carries the projector.
+
+    Every shell is a rotation inside the environment-free virtual columns, so the
+    result stays orthonormal and orthogonal to the environment.
+
+    Args:
+        mf: Converged embedded closed-shell mean field (HF or KS).
+        atom_indices: 0-based fragment atoms of the embedded molecule.
+        env_cols: Columns of ``mf`` carrying the environment, as returned by
+            ``build_emb_hf`` / ``build_emb_dft``.
+        max_shells: Largest shell index to build after shell 0.
+        proj_basis: Basis whose fragment AOs define shell 0. Defaults to the
+            molecule's own basis, as in the previous implementation; a minimal
+            basis such as ``"minao"`` gives a smaller shell 0.
+        tol: Singular values at or below this end a shell.
+        semicanonical: Diagonalise the Fock operator within each shell, so its
+            orbitals carry orbital energies. The span of each shell is unchanged.
+
+    Returns:
+        A :class:`CLSelection`.
+
+    Raises:
+        NotImplementedError: For open-shell mean fields.
+    """
+    xp = nbed.backend.xp
+    mol = mf.mol
+    mo_coeff = xp.asarray(mf.mo_coeff)
+    mo_occ = xp.rint(xp.asarray(mf.mo_occ)).astype(int)
+    if mo_coeff.ndim != 2 or xp.any(mo_occ == 1):
+        raise NotImplementedError("concentric localization is closed shell only")
+
+    env_cols = xp.asarray(env_cols, dtype=int)
+    occ_cols = xp.where(mo_occ > 0)[0]
+    vir_safe = xp.setdiff1d(xp.where(mo_occ == 0)[0], env_cols)
+    c_vir = mo_coeff[:, vir_safe]
+
+    dm = mf.make_rdm1()
+    fock = xp.asarray(mf.get_hcore()) + xp.asarray(mf.get_veff(dm=dm))
+
+    # shell 0: overlap with the fragment AOs in the projection basis
+    p_ref, n_ref = fragment_valence_projector(
+        mol, atom_indices, ref_basis=mol.basis if proj_basis is None else proj_basis,
+        drop_core=False)
+    weights, rot = xp.linalg.eigh(c_vir.T @ p_ref @ c_vir)
+    order = xp.argsort(-weights)
+    weights, rot = weights[order], rot[:, order]
+    span, ker = _shell_split(xp.clip(weights, 0.0, None), rot, n_ref, tol)
+    shells = [c_vir @ span]
+    singular_values = [xp.sqrt(xp.clip(weights, 0.0, None))]
+    c_ker = c_vir @ ker
+    c_built = xp.concatenate([mo_coeff[:, occ_cols], shells[0]], axis=1)
+
+    # further shells: Fock coupling between everything built so far and the kernel
+    for _ in range(max_shells):
+        if c_ker.shape[1] == 0 or shells[-1].shape[1] == 0:
+            break
+        if c_ker.shape[1] == 1:
+            # a single orbital has nothing left to decompose: it is the last shell
+            shells.append(c_ker)
+            singular_values.append(xp.abs(c_built.T @ fock @ c_ker).max(axis=0))
+            c_ker = c_ker[:, :0]
+            break
+        _, sigma, vt = xp.linalg.svd(c_built.T @ fock @ c_ker)
+        vecs = vt.T
+        span, ker = _shell_split(sigma, vecs, n_ref, tol)
+        singular_values.append(sigma)
+        if span.shape[1] == 0:
+            break
+        shells.append(c_ker @ span)
+        c_built = xp.concatenate([c_built, shells[-1]], axis=1)
+        c_ker = c_ker @ ker
+
+    if semicanonical:
+        semi = []
+        for block in shells:
+            if block.shape[1]:
+                _, vecs = xp.linalg.eigh(block.T @ fock @ block)
+                block = block @ vecs
+            semi.append(block)
+        shells = semi
+
+    c_full = mo_coeff.copy()
+    cols = []
+    start = 0
+    for block in shells:
+        cols.append(vir_safe[start:start + block.shape[1]])
+        c_full[:, cols[-1]] = block
+        start += block.shape[1]
+    remainder_cols = vir_safe[start:]
+    c_full[:, remainder_cols] = c_ker
+
+    ovlp = xp.asarray(mf.get_ovlp())
+    assert xp.allclose(c_full.T @ ovlp @ c_full, xp.eye(c_full.shape[1]), atol=1e-8), \
+        "the concentric shells are not orthonormal"
+
+    return CLSelection(
+        c_full=c_full,
+        occ_cols=occ_cols,
+        shell_cols=[c for c in cols if len(c)],
+        remainder_cols=remainder_cols,
+        env_cols=env_cols,
+        singular_values=singular_values,
+        atom_indices=xp.asarray(atom_indices),
+    )
+
+
 def report_cas_orbitals(mol, c_cas, atom_indices, n_occ, mo_energy=None, p_ref=None,
                         occ_no=None):
     """Readable table of what ended up in the CAS.

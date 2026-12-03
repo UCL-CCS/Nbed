@@ -31,6 +31,11 @@ global KS  (dft.RKS / dft.ROKS on the whole molecule)
 act_env_space.select_act_env_space(mf, atom_indices, n_occ_active, n_vir_active, mo_coeff, max_spread)
    │   rank occupied and virtual MOs separately by Lowdin population on the target atoms,
    │   optionally rejecting diffuse orbitals by orbital_spread
+   │ or act_env_space.spade_partition(mf, atom_indices, n_act_occ)   (closed shell)
+   │   SVD of the S^1/2-orthogonalised occupied block on the fragment AOs; cut at the
+   │   largest singular-value gap; returns rotated orbitals to pass to EmbedSCF
+   │   along a path: ace_of_spade(mfs, atom_indices).n_act_occ fixes one cut for all
+   │   structures (Kolodzeiski & Stein, JCTC 19, 6643 (2023))
    ▼   → active_idxs, env_idxs
 EmbedSCF(global_scf, active_idxs, env_idxs, C, mo_occ, S, max_memory, mu_val)
    │   reorder columns to [occ_env | occ_act | vir_act | vir_env]  (PySCF CAS order)
@@ -46,6 +51,11 @@ build_emb_dft(xc, proj_type="mu"|"huz", ...)   or   build_emb_hf(proj_type=..., 
         │
         ├─ get_mo_integrals(mf_emb, C, norb, nelecas, mo_cas_idxs)  → (E_core, h1, eri)
         │        uses the embedded hcore *without* the Huzinaga term (always on CPU)
+        │
+        ├─ cas_space.concentric_localization(mf_emb, atom_indices, env_cols=...)
+        │        virtual shells: shell 0 overlaps the fragment AOs, each next shell is
+        │        Fock-coupled to the orbitals so far (Claudino & Mayhall, JCTC 2019)
+        │        → CLSelection; cl.mo_cas_idxs(n_shells) feeds get_mo_integrals
         │
         └─ cas_space.select_cas_by_mp2_no(mf_emb, atom_indices, n_cas_vir, env_cols=...)
                  stage 1  fragment_valence_projector → valence_virtual_rotation
