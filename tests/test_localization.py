@@ -15,7 +15,6 @@ from nbed.act_env_space import (
     SpadePartition,
     ace_of_spade,
     ace_peak,
-    fit_occupations,
     largest_gap,
     spade_partition,
     spade_singular_values,
@@ -146,7 +145,7 @@ def fermi_sigma(beta, m, n):
 def test_occupation_fit_is_exact_on_its_model(beta, m, n):
     """The closed-form fit recovers beta and m from model singular values."""
     sigma = fermi_sigma(beta, m, n)
-    fit = fit_occupations(sigma)
+    _, fit = ace_peak(sigma)
     assert fit is not None
     assert np.isclose(fit.beta, beta, rtol=1e-6)
     assert np.isclose(fit.m, m, rtol=1e-6, atol=1e-6)
@@ -167,7 +166,7 @@ def test_ace_peak_rules():
     assert fit is None and position == 3.5
     assert ace_peak([0.8])[0] == 1.5
     # increasing values cannot be a Fermi edge
-    assert fit_occupations([0.2, 0.5, 0.9]) is None
+    assert ace_peak([0.2, 0.5, 0.9]) == (1.5, None)
 
 
 def test_ace_result_is_frozen_and_validated():

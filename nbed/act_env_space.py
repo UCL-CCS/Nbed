@@ -400,44 +400,6 @@ class OccupationFit:
         return self.m + math.log(2.0) / self.beta
 
 
-def fit_occupations(sigma: ArrayLike) -> OccupationFit | None:
-    """Fit ``sigma_i^2 = 1 / (1 + exp(beta (i - m)))`` in closed form.
-
-    The model is linear after a transform: ``log(1 / sigma_i^2 - 1) = beta i - beta m``,
-    so ``beta`` and ``m`` follow from a weighted linear least-squares fit, with no
-    starting guess, bounds or iteration. The weights ``(sigma^2 (1 - sigma^2))^2`` make
-    this the first-order equivalent of least squares on the occupations themselves:
-    the transform stretches errors by ``1 / (sigma^2 (1 - sigma^2))``. Orbitals with
-    ``sigma^2`` of exactly 0 or 1 carry no information about the transition and have
-    zero weight; values within round-off of them get a correspondingly tiny one.
-
-    Args:
-        sigma: SPADE singular values, descending, one per occupied orbital.
-
-    Returns:
-        The fit, or ``None`` when fewer than two orbitals lie strictly inside the
-        transition or the fitted values do not decrease (``beta <= 0``).
-    """
-    occ = numpy.asarray(
-        sigma.get() if hasattr(sigma, "get") else sigma, dtype=numpy.float64) ** 2
-    index = numpy.arange(1, len(occ) + 1, dtype=numpy.float64)
-    inside = (occ > 0.0) & (occ < 1.0)
-    if inside.sum() < 2:
-        return None
-    occ, index = occ[inside], index[inside]
-    logit = numpy.log((1.0 - occ) / occ)
-    weight = (occ * (1.0 - occ)) ** 2
-    index_mean = numpy.average(index, weights=weight)
-    logit_mean = numpy.average(logit, weights=weight)
-    spread = float(numpy.sum(weight * (index - index_mean) ** 2))
-    if spread == 0.0:
-        return None
-    beta = float(numpy.sum(weight * (index - index_mean) * (logit - logit_mean)) / spread)
-    if not beta > 0.0:
-        return None
-    return OccupationFit(beta=beta, m=float(index_mean - logit_mean / beta))
-
-
 @dataclass(frozen=True, slots=True)
 class ACEResult:
     """Outcome of :func:`ace_of_spade`.
@@ -472,28 +434,56 @@ class ACEResult:
 
 
 def ace_peak(sigma: ArrayLike) -> tuple[float, OccupationFit | None]:
-    """Where one structure's singular values fall fastest, on the orbital axis.
+    """Fit one structure's singular values and find where they fall fastest.
 
-    Fits the occupations with :func:`fit_occupations`; the fitted gaps
-    ``Delta sigma`` are then the derivative of the square root of a Fermi function,
-    as in Kolodzeiski and Stein, J. Chem. Theory Comput. 19, 6643 (2023), and their
-    maximum is :attr:`OccupationFit.steepest`. Gap ``i`` (between orbitals ``i`` and
-    ``i + 1``) sits at ``i + 1/2`` on this axis, so a clean gap after orbital ``n``
-    gives a peak near ``n + 1/2``. The maximum is taken over the gaps that exist, i.e.
-    the peak is kept within ``[1.5, n_occ - 0.5]``.
+    The squared singular values are fitted as occupations,
+    ``sigma_i^2 = 1 / (1 + exp(beta (i - m)))``, in closed form: the model is linear
+    after a transform, ``log(1 / sigma_i^2 - 1) = beta i - beta m``, so ``beta`` and
+    ``m`` follow from a weighted linear least-squares fit, with no starting guess,
+    bounds or iteration. The weights ``(sigma^2 (1 - sigma^2))^2`` make this the
+    first-order equivalent of least squares on the occupations themselves: the
+    transform stretches errors by ``1 / (sigma^2 (1 - sigma^2))``. Orbitals with
+    ``sigma^2`` of exactly 0 or 1 carry no information about the transition and have
+    zero weight; values within round-off of them get a correspondingly tiny one.
+
+    The fitted gaps ``Delta sigma`` are then the derivative of the square root of a
+    Fermi function, as in Kolodzeiski and Stein, J. Chem. Theory Comput. 19, 6643
+    (2023), and their maximum is :attr:`OccupationFit.steepest`. Gap ``i`` (between
+    orbitals ``i`` and ``i + 1``) sits at ``i + 1/2`` on this axis, so a clean gap
+    after orbital ``n`` gives a peak near ``n + 1/2``. The maximum is taken over the
+    gaps that exist, i.e. the peak is kept within ``[1.5, n_occ - 0.5]``.
 
     Args:
-        sigma: SPADE singular values, descending.
+        sigma: SPADE singular values, descending, one per occupied orbital.
 
     Returns:
-        Tuple ``(position, fit)``. Without a usable fit (``fit`` is ``None``) the
-        position is SPADE's largest gap, ``largest_gap(sigma) + 1/2``.
+        Tuple ``(position, fit)``. When fewer than two orbitals lie strictly inside
+        the transition, or the fitted values do not decrease (``beta <= 0``), there is
+        no usable fit: ``fit`` is ``None`` and the position is SPADE's largest gap,
+        ``largest_gap(sigma) + 1/2``.
     """
     values = numpy.asarray(sigma.get() if hasattr(sigma, "get") else sigma,
                            dtype=numpy.float64)
-    fit = fit_occupations(values)
-    if fit is None or len(values) < 2:
-        return largest_gap(values) + 0.5, None
+    fallback = largest_gap(values) + 0.5, None
+
+    occ = values**2
+    index = numpy.arange(1, len(occ) + 1, dtype=numpy.float64)
+    inside = (occ > 0.0) & (occ < 1.0)
+    if inside.sum() < 2:
+        return fallback
+    occ, index = occ[inside], index[inside]
+    logit = numpy.log((1.0 - occ) / occ)
+    weight = (occ * (1.0 - occ)) ** 2
+    index_mean = numpy.average(index, weights=weight)
+    logit_mean = numpy.average(logit, weights=weight)
+    spread = float(numpy.sum(weight * (index - index_mean) ** 2))
+    if spread == 0.0:
+        return fallback
+    beta = float(numpy.sum(weight * (index - index_mean) * (logit - logit_mean)) / spread)
+    if not beta > 0.0:
+        return fallback
+
+    fit = OccupationFit(beta=beta, m=float(index_mean - logit_mean / beta))
     return min(max(fit.steepest, 1.5), len(values) - 0.5), fit
 
 
@@ -507,10 +497,10 @@ def ace_of_spade(
     Kolodzeiski and Stein, J. Chem. Theory Comput. 19, 6643 (2023):
 
     1. run SPADE at every structure;
-    2. fit its singular values with :func:`fit_occupations` (closed form), whose
-       gaps are the derivative of the square root of a Fermi function;
-    3. find where each fit falls fastest (:func:`ace_peak`), average over the
-       structures and round down.
+    2. fit its singular values in closed form with :func:`ace_peak`, whose fitted
+       gaps are the derivative of the square root of a Fermi function, and find
+       where each fit falls fastest;
+    3. average over the structures and round down.
 
     A clean, unchanging gap after orbital ``n`` gives peaks near ``n + 1/2`` and so
     ``n``, SPADE's own choice. Where the singular values change gradually the
